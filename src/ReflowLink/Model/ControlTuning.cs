@@ -19,6 +19,8 @@ namespace ReflowLink.Model {
         public string Unit { get; set; } = "";
         public double Min { get; set; }
         public double Max { get; set; }
+        /// <summary>0 is below the range, but valid: it switches this part of the control off.</summary>
+        public bool ZeroIsOff { get; set; }
         public int Decimals { get; set; }
         /// <summary>Value read from a factory ACHI IR6500; used while no controller is connected.</summary>
         public double Factory { get; set; }
@@ -33,9 +35,9 @@ namespace ReflowLink.Model {
             return Unit.Length == 0 ? n : Unit == "%" ? n + " %" : $"{n} {Unit}";
         }
 
-        public string RangeText => $"{Name} must be between {Format(Min)} and {Format(Max)}.";
+        public string RangeText => $"{Name} must be between {Format(Min)} and {Format(Max)}{(ZeroIsOff ? ", or 0 (off)" : "")}.";
 
-        public bool InRange(double value) => value >= Min - 1e-9 && value <= Max + 1e-9;
+        public bool InRange(double value) => (ZeroIsOff && value == 0) || (value >= Min - 1e-9 && value <= Max + 1e-9);
 
         /// <summary>Largest difference between written and read-back values that still counts as the same.</summary>
         public double Tolerance => 0.5 * Math.Pow(10, -Decimals) + 1e-6;
@@ -74,6 +76,7 @@ namespace ReflowLink.Model {
             Unit = "s",
             Min = 1,
             Max = 8000,
+            ZeroIsOff = true,
             Decimals = 0,
             Factory = 61,
             Group = TuningGroup.Pid,
@@ -90,6 +93,7 @@ namespace ReflowLink.Model {
             Unit = "s",
             Min = 1,
             Max = 999,
+            ZeroIsOff = true,
             Decimals = 0,
             Factory = 9,
             Group = TuningGroup.Pid,

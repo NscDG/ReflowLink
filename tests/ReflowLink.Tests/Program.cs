@@ -378,6 +378,12 @@ namespace ReflowLink.Tests {
                 Eq((true, false), SyncCoordinator.Decide(sync, Ir(run, 230, 230, 4), Bed(run, 170, 175, 4)));
                 Eq((false, true), SyncCoordinator.Decide(sync, Ir(run, 225, 228, 4), Bed(run, 180, 180, 4)));
                 Eq((false, false), SyncCoordinator.Decide(sync, Ir(run, 229, 230, 4), Bed(run, 179, 180, 4)));
+                // The other one doesn't have to be in the same step yet: it's waited for until it has been there.
+                Eq((true, false), SyncCoordinator.Decide(sync, Ir(run, 230, 230, 4), Bed(run, 180, 180, 3)));
+                Eq((false, false), SyncCoordinator.Decide(sync, Ir(run, 228, 228, 4), Bed(run, 180, 180, 3)));
+                Eq((false, true), SyncCoordinator.Decide(sync, Ir(run, 140, 140, 1), Bed(run, 160, 160, 2)));
+                // Two steps ahead, past one it should have waited in.
+                Eq((false, true), SyncCoordinator.Decide(sync, Ir(run, 140, 140, 1), Bed(run, 170, 172, 3)));
                 // One controller finished or stopped: never hold the other.
                 Eq((false, false), SyncCoordinator.Decide(sync, Ir(run, 150, 152, 2), Bed(ProgramState.Idle, 120, 120, null)));
                 // Steps not reported: can't apply per-step choices.
@@ -496,7 +502,7 @@ namespace ReflowLink.Tests {
                 bed.UploadProfile(one, 4, UnusedStepMode.Zeros, true, null, CancellationToken.None);
                 var ex = Catch<ProfileRejectedException>(() => PatternPair.Check(ir, bed, 4, 260, 260, null, CancellationToken.None));
                 False(ex.PatternChanged, "nothing changed");
-                True(ex.Issues.Any(i => i.Contains("step(s)")), string.Join(" | ", ex.Issues));
+                True(ex.Issues.Any(i => i.Contains(" in this pattern and the IR controller ")), string.Join(" | ", ex.Issues));
             });
 
             Run("Bed heat: nothing is written while either controller runs a program", () => {
@@ -898,15 +904,14 @@ namespace ReflowLink.Tests {
                 True(st.BedIn2Shown && bed.ReadIn2 && !ir.ReadIn2, "second PC410: its IN2 can be shown");
 
                 string folder = Path.Combine(Path.GetTempPath(), "reflowlink_in2_test");
-                using (var rec = new CsvRecorder(folder, "in2", withIrIn2: true)) {
-                    rec.Write(new Telemetry { Time = DateTime.Now, Pv = 150, Pv2 = 98.25, State = ProgramState.Running });
-                    string path = rec.FilePath;
-                    rec.Dispose();
-                    var lines = File.ReadAllLines(path);
-                    True(lines[0].EndsWith(",in2_top_ir_c"), "header: " + lines[0]);
-                    True(lines[1].EndsWith(",98.3") || lines[1].EndsWith(",98.2"), "row: " + lines[1]);
-                    File.Delete(path);
-                }
+                using var rec = new CsvRecorder(folder, "in2", withIrIn2: true);
+                rec.Write(new Telemetry { Time = DateTime.Now, Pv = 150, Pv2 = 98.25, State = ProgramState.Running });
+                string path = rec.FilePath;
+                rec.Dispose();
+                var lines = File.ReadAllLines(path);
+                True(lines[0].EndsWith(",in2_top_ir_c"), "header: " + lines[0]);
+                True(lines[1].EndsWith(",98.3") || lines[1].EndsWith(",98.2"), "row: " + lines[1]);
+                File.Delete(path);
             });
 
             Run("A failing serial port is a controller error, without retries", () => {
@@ -1007,15 +1012,14 @@ namespace ReflowLink.Tests {
                 using var c = NewSim(out var sim);
                 var dev = new Pc410Device(c);
                 dev.Start(0);
+                True(dev.ReadTelemetry().Segment.HasValue, "reported at first");
                 sim.MissingParameters.Add("SE");
                 for (int i = 0; i < 4; i++) dev.ReadTelemetry();
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 False(dev.ReadTelemetry().Segment.HasValue, "not reported");
                 True(sw.ElapsedMilliseconds < 120, "and no longer asked for every poll");
                 sim.MissingParameters.Remove("SE");
-                bool back = false;
-                for (int i = 0; i < 25 && !back; i++) back = dev.ReadTelemetry().Segment.HasValue;
-                True(back, "SE read again");
+                True(WaitFor(() => dev.ReadTelemetry().Segment.HasValue, 3000), "SE read again");
                 True(dev.ReadTelemetry().Segment.HasValue, "and every poll after that");
                 dev.Stop();
             });
@@ -1207,7 +1211,7 @@ namespace ReflowLink.Tests {
                     double bedStart = ctl.Plan.BedStart;
                     Thread.Sleep(2500); // about 25 s of process time
                     double bedSp = ctl.Setpoint.Value - bedStart, irSp = device.Last.Sp.Value;
-                    True(bedSp > 3 && bedSp < 25, $"the bed climbs at about 0.5 °C/s ({bedSp:0.0} °C so far)");
+                    True(bedSp is > 3 and < 25, $"the bed climbs at about 0.5 °C/s ({bedSp:0.0} °C so far)");
                     True(irSp > 70, $"while the IR climbs at 3 °C/s ({irSp:0} °C)");
                     device.RunAsync(d => d.Hold()).Wait();
                     Thread.Sleep(600);
@@ -1382,6 +1386,308 @@ namespace ReflowLink.Tests {
                 }
             });
 
+            foreach (var mode in new[] { BedMode.SinglePc410, BedMode.SecondPc410 }) {
+                string rig = mode == BedMode.SinglePc410 ? "Single PC410" : "Second PC410";
+
+                Run($"{rig}: a wait goes on after the Top IR's connection dropped out", () => {
+                    using var r = new Rig(mode, SlowBed());
+                    bool lost = false;
+                    r.Sync.IrLost += () => lost = r.Sync.IrLeftOnHold;
+                    r.RunToWait();
+                    r.IrSim.Address = 99;
+                    True(WaitFor(() => r.Ir.State == LinkStatus.NoResponse, 5000), "link lost");
+                    True(WaitFor(() => lost, 2000), "reported as left on hold");
+                    r.IrSim.Address = 1;
+                    True(WaitFor(() => r.Ir.State == LinkStatus.Connected && r.Sync.IrWaiting, 5000), "back, and still waiting for the bed");
+                    Eq(ProgramState.Hold, r.IrState());
+                    r.HeatBed();
+                    True(WaitFor(() => !r.Sync.IrWaiting && r.IrState() == ProgramState.Running, 8000), "goes on once the bed is there");
+                });
+
+                Run($"{rig}: a program that only waits is resumed before the connection is closed", () => {
+                    using var r = new Rig(mode, SlowBed());
+                    r.RunToWait();
+                    True(r.Sync.HoldsAnything, "it would stay on hold");
+                    True(r.Sync.LetGoAsync().Result, "confirmed");
+                    Eq(ProgramState.Running, r.IrState());
+                    Thread.Sleep(700);
+                    Eq(ProgramState.Running, r.IrState()); // and isn't held again while the connection is being closed
+                    r.Ir.Disconnect();
+                    Eq(ProgramState.Running, r.IrState());
+                });
+
+                Run($"{rig}: a program held by the user is left alone, also after connecting again", () => {
+                    using var r = new Rig(mode, SlowBed());
+                    r.RunToWait();
+                    // The connection goes while the IR waits. What's on hold when it's back may be somebody else's hold.
+                    r.Ir.Disconnect();
+                    False(r.Sync.IrHeldForBed, "forgotten with the connection");
+                    r.ConnectAgain();
+                    Thread.Sleep(1200);
+                    Eq(ProgramState.Hold, r.IrState());
+                    r.Sync.UserHold = true;
+                    False(r.Sync.HoldsAnything, "the user's hold, not a wait");
+                    True(r.Sync.LetGoAsync().Result, "nothing to resume");
+                    Eq(ProgramState.Hold, r.IrState());
+                });
+
+                Run($"{rig}: a hold made at the station while the connection was down is left alone", () => {
+                    using var r = new Rig(mode, SlowBed());
+                    r.RunToWait();
+                    r.IrSim.Address = 99;
+                    True(WaitFor(() => r.Ir.State == LinkStatus.NoResponse, 5000), "link lost");
+                    r.AtStation(r.IrSim, d => d.ResumeIfHeld());
+                    r.IrSim.Advance(60); // on to step 2
+                    r.AtStation(r.IrSim, d => d.HoldIfRunning());
+                    r.IrSim.Address = 1;
+                    True(WaitFor(() => r.Ir.State == LinkStatus.Connected && r.Ir.Last?.Segment == 2, 5000), "back, in step 2");
+                    Thread.Sleep(500);
+                    True(r.Sync.IrHeldByUser && !r.Sync.IrWaiting, "somebody else's hold");
+                    r.HeatBed();
+                    Thread.Sleep(1000);
+                    Eq(ProgramState.Hold, r.IrState());
+                });
+
+                Run($"{rig}: held here and resumed on the front panel, the waits apply again", () => {
+                    using var r = new Rig(mode, SlowBed());
+                    r.Start();
+                    r.Sync.UserHold = true;
+                    r.Both(d => d.Hold());
+                    True(WaitFor(() => r.Ir.Last?.State == ProgramState.Hold, 2000), "on hold");
+                    Thread.Sleep(600);
+                    True(r.Sync.UserHold, "for as long as the controllers are on hold");
+                    r.OnPanel(r.IrSim, d => d.ResumeIfHeld());
+                    if (mode == BedMode.SecondPc410) r.OnPanel(r.BedSim, d => d.ResumeIfHeld());
+                    True(WaitFor(() => !r.Sync.UserHold, 3000), "over when they run again");
+                    True(WaitFor(() => r.Sync.IrWaiting, 10000), "and the IR waits for the bed");
+                });
+            }
+
+            Run("Second PC410: the IR that waits for a bed held on its front panel stays on hold when ReflowLink leaves", () => {
+                using var r = new Rig(BedMode.SecondPc410, SlowBed());
+                r.RunToWait();
+                r.OnPanel(r.BedSim, d => d.HoldIfRunning());
+                True(WaitFor(() => r.Sync.HeldByUser, 3000), "the bed is on hold");
+                True(r.Sync.BedHeldByUser && !r.Sync.IrHeldByUser, "and the IR only waits");
+                r.State.LetGo(); // before disconnecting or exiting
+                r.Bed.Disconnect();
+                Thread.Sleep(800);
+                Eq(ProgramState.Hold, r.IrState()); // it mustn't go on heating alone
+                True(r.Sync.HeldByUser, "Resume is offered for it");
+            });
+
+            Run("Second PC410: the Top IR stops answering while the bed waits for it", () => {
+                var prof = new ReflowProfile { Name = "Slow IR", Holdback = 5, BedHoldback = 5 };
+                prof.Steps.Add(new ProfileStep(0.5, 60, 5) { BedTarget = 80, BedRampRate = 3, WaitForIr = true });
+                prof.Steps.Add(new ProfileStep(0.5, 70, 600) { BedTarget = 90, BedRampRate = 3 });
+                foreach (var (held, bedResumed) in new[] { (false, false), (true, false), (true, true) }) {
+                    using var r = new Rig(BedMode.SecondPc410, prof);
+                    (bool IrHeld, bool BedStays)? told = null;
+                    r.Sync.IrLost += () => told = (r.Sync.IrHeldByUser, r.Sync.BedStaysOnHold);
+                    r.Start();
+                    True(WaitFor(() => r.Sync.BedWaiting && r.Bed.Last.State == ProgramState.Hold, 10000), "the bed waits for the IR");
+                    False(r.Sync.BedStaysOnHold, "it's resumed before its connection is closed");
+                    if (held) {
+                        r.OnPanel(r.IrSim, d => d.HoldIfRunning());
+                        True(WaitFor(() => r.Sync.IrStaysOnHold && r.Sync.BedStaysOnHold, 3000), "somebody has put the IR on hold: the bed doesn't go on alone");
+                    }
+                    r.IrSim.Address = 99;
+                    True(WaitFor(() => told != null, 5000), "link lost");
+                    Eq((held, held), told.Value); // what the user is told
+                    if (!held) {
+                        True(WaitFor(() => r.Bed.Last.State == ProgramState.Running, 3000), "the IR runs on, and so does the bed");
+                        False(r.Sync.HeldByUser, "nobody has put anything on hold");
+                        continue;
+                    }
+                    Thread.Sleep(1000);
+                    Eq(ProgramState.Hold, r.Bed.Last.State);
+                    if (bedResumed) {
+                        True(r.Sync.BedWaiting, "still waiting for the IR");
+                        r.OnPanel(r.BedSim, d => d.ResumeIfHeld());
+                        True(WaitFor(() => r.Bed.Last.State == ProgramState.Running && !r.Sync.BedWaiting, 3000), "resumed at the station: it isn't waiting any more");
+                        continue;
+                    }
+                    r.IrSim.Address = 1;
+                    True(WaitFor(() => r.Ir.State == LinkStatus.Connected, 5000), "back");
+                    Thread.Sleep(600);
+                    True(r.Sync.BedWaiting && r.Bed.Last.State == ProgramState.Hold, "still waiting");
+                    r.OnPanel(r.IrSim, d => d.ResumeIfHeld());
+                    True(WaitFor(() => !r.Sync.BedWaiting && r.Bed.Last.State == ProgramState.Running, 20000), "goes on once the IR is at its set temperature");
+                }
+            });
+
+            Run("Stop: each of two controllers is told once before making sure of it", () => {
+                using var c = NewFaulty(out var line, out var sim, retries: 3);
+                c.ResponseTimeoutMs = 2000;
+                var dev = new Pc410Device(c);
+                dev.Start(0);
+                line.OnFrame = f => Fault.LoseReply;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                dev.StopOnce(); // never throws
+                True(sw.ElapsedMilliseconds < 1000, $"a silent controller only holds up the other one briefly ({sw.ElapsedMilliseconds} ms)");
+                Eq(1, line.Sent("OS=>0000"));
+                line.OnFrame = null;
+                Eq(ProgramState.Idle, dev.ReadState());
+
+                using var r = new Rig(BedMode.SecondPc410, SlowBed());
+                r.Start();
+                r.BedSim.Address = 99;
+                var failed = ReflowLink.UI.AppState.StopHeatingAsync([r.State.Ir, r.State.BedChannel]).Result;
+                Eq(ProgramState.Idle, r.IrState());
+                True(failed.Count == 1 && failed[0].StartsWith("Bed Heat: "), "the one that didn't confirm it is named: " + string.Join(" | ", failed));
+            });
+
+            Run("A hold the controllers refuse doesn't switch the waits off", () => {
+                using var r = new Rig(BedMode.SecondPc410, SlowBed());
+                r.Start();
+                r.IrSim.RefusedWrites.Add("OS");
+                r.BedSim.RefusedWrites.Add("OS");
+                r.Sync.UserHold = true;
+                try { r.Both(d => d.HoldIfRunning()); } catch (AggregateException) { }
+                r.IrSim.RefusedWrites.Remove("OS");
+                r.BedSim.RefusedWrites.Remove("OS");
+                Thread.Sleep(600);
+                True(r.Sync.UserHold, "not known yet");
+                r.Sync.UserHoldRefused();
+                True(WaitFor(() => !r.Sync.UserHold, 2000), "both still run: there's no hold");
+                True(WaitFor(() => r.Sync.IrWaiting, 10000), "the IR waits for the bed");
+            });
+
+            Run("Single PC410: connecting again during a run doesn't start the bed's program over", () => {
+                using var r = new Rig(BedMode.SinglePc410, SlowBed());
+                r.Start();
+                True(WaitFor(() => r.State.BedSwitch.Plan != null, 3000), "regulating");
+                r.Ir.Disconnect();
+                r.ConnectAgain();
+                True(WaitFor(() => r.Ir.Last?.State == ProgramState.Running && r.State.BedSwitch.Reason != "Not connected", 3000), "the run goes on");
+                Thread.Sleep(600);
+                Eq(null, r.State.BedSwitch.Plan);
+                Eq("From the next run", r.State.BedSwitch.Reason);
+                False(r.IrSim.Out2, "bed off");
+                True(r.IrState() == ProgramState.Running && !r.Sync.IrWaiting, "and the IR isn't held up for it");
+                r.Both(d => d.Stop());
+                True(WaitFor(() => r.Ir.Last?.State == ProgramState.Idle, 3000), "stopped");
+                Thread.Sleep(300);
+                r.Start();
+                True(WaitFor(() => r.State.BedSwitch.Plan != null, 3000), "the next run heats the bed again: " + r.State.BedSwitch.Reason);
+            });
+
+            Run("Single PC410: a run stopped on the front panel before its first reading leaves no bed program behind", () => {
+                var settings = new AppSettings();
+                settings.Bed.Mode = BedMode.SinglePc410;
+                var prof = SlowBed();
+                settings.SetSync(0, prof);
+                var device = new DeviceService();
+                try {
+                    device.ConnectAsync(new ConnectionOptions { UseSimulator = true, SimulatorSpeed = 10, PollIntervalMs = 200 }).Wait();
+                    device.ReadIn2 = device.ReadAlarm2 = true;
+                    var ctl = new BedSwitchController(device, settings) { Enabled = true, KnownPattern = _ => null };
+                    True(WaitFor(() => ctl.Reason == "Idle", 3000), "idle: " + ctl.Reason);
+                    ctl.Begin(BedPlan.From(settings.SyncFor(0), 25, 25)); // started here, and stopped there at once
+                    True(WaitFor(() => ctl.Plan == null, 3000), "gone after two idle readings");
+                    device.RunAsync(d => d.Start(0)).Wait(); // later, from the front panel
+                    Thread.Sleep(800);
+                    Eq(null, ctl.Plan);
+                    Eq("Pattern not checked", ctl.Reason);
+                } finally {
+                    device.Dispose();
+                }
+            });
+
+            Run("Single PC410: after failed writes, off is tried again with every reading", () => {
+                using var r = new Rig(BedMode.SinglePc410, SlowBed());
+                r.Start();
+                True(WaitFor(() => r.IrSim.Out2, 8000), "heating");
+                r.IrSim.RefusedWrites.Add("A2");
+                r.State.BedSwitch.Stop();
+                Thread.Sleep(3000); // many failed writes: switching on would be put off by up to 30 s now
+                True(r.IrSim.Out2, "still on");
+                r.IrSim.RefusedWrites.Remove("A2");
+                True(WaitFor(() => !r.IrSim.Out2, 1000), "off as soon as the controller takes it");
+            });
+
+            Run("Lost connections: an alarm only when that controller's program was running", () => {
+                using (var r = new Rig(BedMode.SinglePc410, SlowBed())) {
+                    int lost = 0;
+                    r.Sync.IrLost += () => lost++;
+                    r.Start();
+                    Thread.Sleep(600);
+                    r.Both(d => d.Stop());
+                    True(WaitFor(() => r.Ir.Last?.State == ProgramState.Idle, 3000), "stopped");
+                    r.Sync.Reset(); // as at the end of every run
+                    r.IrSim.Address = 99; // the station is switched off
+                    True(WaitFor(() => r.Ir.State == LinkStatus.NoResponse, 5000), "gone");
+                    Thread.Sleep(300);
+                    Eq(0, lost);
+                }
+                using (var r = new Rig(BedMode.SecondPc410, SlowBed())) {
+                    var lost = new List<bool>();
+                    r.Sync.BedLost += irRan => lost.Add(irRan);
+                    r.Start();
+                    r.OnPanel(r.IrSim, d => d.Stop()); // only the bed's program is left
+                    True(WaitFor(() => r.Ir.Last?.State == ProgramState.Idle && r.Bed.Last?.State == ProgramState.Running, 3000), "the bed runs alone");
+                    Thread.Sleep(500);
+                    r.BedSim.Address = 99;
+                    True(WaitFor(() => lost.Count > 0, 5000), "still worth an alarm");
+                    Eq(false, lost[0]); // but there's no Top IR program to stop
+                    Eq(1, lost.Count);
+                }
+            });
+
+            Run("Longest wait: asked about without the other's program state too, and the user's hold doesn't count", () => {
+                using var r = new Rig(BedMode.SecondPc410, SlowBed());
+                r.Sync.MaxWaitMinutes = 1; // 6 s here
+                int asked = 0;
+                r.Sync.WaitTimeout += what => asked++;
+                r.RunToWait();
+                r.Sync.UserHold = true;
+                r.Both(d => d.HoldIfRunning());
+                Thread.Sleep(7000);
+                Eq(0, asked);
+                r.Both(d => d.ResumeIfHeld());
+                r.Sync.UserHold = false;
+                True(WaitFor(() => r.Sync.IrWaiting, 3000), "waiting again");
+                Thread.Sleep(1500);
+                Eq(0, asked); // the 70 s on hold were the user's
+                r.BedSim.MissingParameters.Add("OS");
+                True(WaitFor(() => asked > 0, 8000), "asked after a minute of waiting");
+            });
+
+            Run("While ReflowLink regulates the bed, it reads at least once a second", () => {
+                var settings = new AppSettings { StationId = StationCatalog.DefaultId, PollIntervalMs = 10000 };
+                settings.Bed.Mode = BedMode.SinglePc410;
+                var ir = new DeviceService();
+                var bed = new DeviceService();
+                try {
+                    var st = new ReflowLink.UI.AppState(settings, ir, bed);
+                    int readings = 0;
+                    ir.TelemetryReceived += t => readings++;
+                    ir.ConnectAsync(new ConnectionOptions { UseSimulator = true, PollIntervalMs = 10000 }).Wait();
+                    Thread.Sleep(3500);
+                    True(readings is >= 3 and <= 6, $"{readings} readings in 3.5 s");
+                    settings.Bed.Mode = BedMode.None;
+                    st.ApplyBedMode();
+                    Eq(int.MaxValue, ir.LongestPollIntervalMs);
+                } finally {
+                    ir.Dispose();
+                    bed.Dispose();
+                }
+            });
+
+            Run("The waits go by the holdback that's in the controllers now", () => {
+                var settings = new AppSettings { StationId = StationCatalog.DefaultId };
+                settings.Bed.Mode = BedMode.SecondPc410;
+                settings.SetSync(2, SlowBed());
+                settings.SetSync(5, SlowBed());
+                var st = new ReflowLink.UI.AppState(settings, new DeviceService(), new DeviceService());
+                st.NoteHoldback(false, 12);
+                st.NoteHoldback(true, 20);
+                foreach (int slot in new[] { 2, 5 }) {
+                    Eq(12.0, settings.SyncFor(slot).IrHoldback);
+                    Eq(20.0, settings.SyncFor(slot).BedHoldback);
+                }
+            });
+
             Run("Single PC410: a start that overtakes Stop doesn't switch the bed back on", () => {
                 var settings = new AppSettings();
                 settings.Bed.Mode = BedMode.SinglePc410;
@@ -1407,7 +1713,18 @@ namespace ReflowLink.Tests {
                     Eq("Stopped", ctl.Reason);
                     device.RunAsync(d => d.Stop()).Wait();
                     True(WaitFor(() => ctl.Reason == "Idle", 3000), "idle: " + ctl.Reason);
-                    device.RunAsync(d => d.Start(0)).Wait();
+                    ctl.Stop(); // a Stop from before the start is over with it, even without a reading in between
+                    ctl.Begin(BedPlan.From(settings.SyncFor(0), 25, 25), ctl.Stops);
+                    True(ctl.Plan != null, "begun");
+                    // The bed's off is still on its way and goes first: a start that's in its way gives up.
+                    True(WaitFor(() => {
+                        try {
+                            device.RunAsync(d => d.Start(0)).Wait();
+                            return true;
+                        } catch (AggregateException ex) when (ex.GetBaseException() is OperationCanceledException) {
+                            return false;
+                        }
+                    }, 2000), "started");
                     True(WaitFor(() => sim.Out2, 8000), "the next run heats again");
                     device.RunAsync(d => d.Stop()).Wait();
                 } finally {
@@ -1587,16 +1904,400 @@ namespace ReflowLink.Tests {
                     Eq(160.0, ReflowProfile.Load(Path.Combine(target, "Leaded.rlprofile")).Steps[0].Target); // the user's own file is kept
                     True(File.Exists(Path.Combine(target, "Leaded (imported).rlprofile")), "the imported one gets a new name");
 
-                    var here = new AppSettings { WindowX = 50, WindowWidth = 1500 };
+                    var r4 = loaded.RestoreProfiles(target);
+                    Eq(2, r4.AlreadyThere); // importing it again doesn't add more copies
+                    Eq(3, Directory.GetFiles(target).Length);
+
+                    var here = new AppSettings { WindowX = 50, WindowWidth = 1500, LogFolder = @"D:\Logs", BlockedPatterns = [7] };
                     var installed = loaded.SettingsForThisPc(here, target);
                     Eq(50, installed.WindowX);
                     Eq(1500, installed.WindowWidth);
-                    Eq(Path.Combine(target, "Leaded.rlprofile"), installed.LastProfilePath);
-                    Eq("", installed.LogFolder);
+                    Eq(Path.Combine(target, "Leaded (imported).rlprofile"), installed.LastProfilePath);
+                    Eq(@"D:\Logs", installed.LogFolder);
+                    Eq("2,7", string.Join(",", installed.BlockedPatterns)); // blocked here stays blocked
                     Throws<InvalidDataException>(() => SetupBackup.Load(Path.Combine(source, "broken.rlprofile")));
                 } finally {
                     Directory.Delete(root, true);
                 }
+            });
+
+            Run("Backup & Restore: profiles saved as .xml and in folders are included, and stay inside the profile folder", () => {
+                string root = Path.Combine(Path.GetTempPath(), "reflowlink_backup_test_" + Guid.NewGuid().ToString("N"));
+                string source = Path.Combine(root, "source"), target = Path.Combine(root, "target");
+                Directory.CreateDirectory(Path.Combine(source, "Xbox"));
+                try {
+                    var a = new ReflowProfile { Name = "A" };
+                    a.Steps.Add(new ProfileStep(1, 150, 60));
+                    a.Save(Path.Combine(source, "A.xml"));
+                    a.Save(Path.Combine(source, "Xbox", "A.rlprofile"));
+                    File.WriteAllText(Path.Combine(source, "other.xml"), "<something/>");
+                    Eq(2, SetupBackup.CountProfiles(source));
+                    var backup = SetupBackup.Create(new AppSettings { LastProfilePath = Path.Combine(source, "Xbox", "A.rlprofile") }, source);
+                    Eq(2, backup.Profiles.Count);
+                    Eq(0, backup.Unreadable.Count); // another program's .xml isn't a profile that got left out
+                    backup.Profiles.Add(new BackupProfile { FileName = @"..\..\outside.rlprofile", Profile = a });
+                    Eq(3, backup.RestoreProfiles(target).Added);
+                    True(File.Exists(Path.Combine(target, "A.xml")) && File.Exists(Path.Combine(target, "Xbox", "A.rlprofile")), "same folders");
+                    Eq(3, Directory.GetFiles(target, "*", SearchOption.AllDirectories).Length);
+                    Eq(Path.Combine(target, "Xbox", "A.rlprofile"), backup.SettingsForThisPc(new AppSettings(), target).LastProfilePath);
+                } finally {
+                    Directory.Delete(root, true);
+                }
+            });
+
+            Run("Stop: a damaged frame is sent again, and the controller is asked whether it stopped", () => {
+                using var c = NewFaulty(out var line, out var sim, retries: 1);
+                var dev = new Pc410Device(c);
+                dev.Start(0);
+                line.OnFrame = f => f == "OS=>0000" && line.Sent(f) == 1 ? Fault.Damage : Fault.None;
+                dev.Stop();
+                Eq(2, line.Sent("OS=>0000"));
+                Eq(ProgramState.Idle, dev.ReadState());
+                // A real refusal still ends as one.
+                sim.RefusedWrites.Add("SL");
+                Throws<Pc410NakException>(() => c.Write("SL", "50"));
+            });
+
+            Run("Stop: a program that keeps running is reported, not called stopped", () => {
+                using var c = NewFaulty(out var line, out _);
+                var dev = new Pc410Device(c);
+                dev.Start(0);
+                line.OnFrame = f => f == "OS=>0000" ? Fault.AckOnly : Fault.None;
+                True(Catch<Pc410Exception>(dev.Stop).Message.Contains("still running"), "says so");
+                Eq(3, line.Sent("OS=>0000"));
+                line.OnFrame = null;
+                dev.Stop();
+            });
+
+            Run("Stop goes ahead of requests that aren't answered, between their retries too", () => {
+                var device = new DeviceService();
+                try {
+                    device.ConnectAsync(new ConnectionOptions { UseSimulator = true, PollIntervalMs = 5000, ResponseTimeoutMs = 300, Retries = 5 }).Wait();
+                    device.RunAsync(d => d.Start(0)).Wait();
+                    // Six attempts of 300 ms each, for one parameter after the other.
+                    var slow = device.RunAsync(d => {
+                        for (int i = 0; i < 5; i++) d.Client.Read("zz");
+                    });
+                    Thread.Sleep(100);
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    device.RunStopAsync(d => d.Stop()).Wait();
+                    True(sw.ElapsedMilliseconds < 900, $"stopped after {sw.ElapsedMilliseconds} ms");
+                    True(Catch<AggregateException>(slow.Wait).InnerException is OperationCanceledException, "the other operation gave way");
+                    Eq(ProgramState.Idle, device.RunAsync(d => d.ReadState()).Result);
+                } finally {
+                    device.Dispose();
+                }
+            });
+
+            Run("Stop for one controller cuts short an operation on both that waits for the other", () => {
+                DeviceService ir = new(), bed = new();
+                try {
+                    var options = new ConnectionOptions { UseSimulator = true, PollIntervalMs = 5000, ResponseTimeoutMs = 300, Retries = 5 };
+                    ir.ConnectAsync(options).Wait();
+                    bed.ConnectAsync(options).Wait();
+                    var both = DeviceService.RunBothAsync(ir, bed, (a, b) => b.Client.Read("zz"));
+                    Thread.Sleep(100);
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    ir.RunStopAsync(d => d.Stop()).Wait();
+                    True(sw.ElapsedMilliseconds < 900, $"stopped after {sw.ElapsedMilliseconds} ms");
+                    True(Catch<AggregateException>(() => both.Wait()).InnerException is OperationCanceledException, "gave way");
+                } finally {
+                    ir.Dispose();
+                    bed.Dispose();
+                }
+            });
+
+            Run("Stop ends an auto-tune as well, even if the program's own Stop gets lost", () => {
+                using var c = NewFaulty(out var line, out _, retries: 0);
+                var dev = new Pc410Device(c);
+                dev.SetAutoTune(true);
+                dev.Stop();
+                Eq(true, dev.ReadAutoTune()); // the program's Stop alone doesn't
+                line.OnFrame = f => f.StartsWith("OS=") ? Fault.LoseRequest : Fault.None;
+                dev.StopHeating(); // no program runs, so its lost Stop doesn't matter
+                Eq(false, dev.ReadAutoTune());
+            });
+
+            Run("Stop is reported as failed when the controller doesn't answer any more", () => {
+                using var c = NewFaulty(out var line, out _, retries: 0);
+                var dev = new Pc410Device(c);
+                dev.Start(0);
+                line.OnFrame = f => Fault.LoseRequest;
+                Throws<Pc410TimeoutException>(dev.StopHeating);
+                line.OnFrame = null;
+                dev.StopHeating();
+                Eq(ProgramState.Idle, dev.ReadState());
+            });
+
+            Run("A start whose reply got lost is stopped again, with one controller too", () => {
+                using var c = NewFaulty(out var line, out _);
+                var dev = new Pc410Device(c);
+                line.OnFrame = f => f == "OS=>0002" ? Fault.LoseReply : Fault.None;
+                True(Catch<Pc410Exception>(() => PatternPair.Start(dev, null, 0)).Message.Contains("stopped again"), "says so");
+                Eq(ProgramState.Idle, dev.ReadState());
+            });
+
+            Run("A failed pair start stops the IR first, without waiting for a bed that doesn't answer", () => {
+                using var ci = NewFaulty(out var irLine, out _);
+                using var cb = NewFaulty(out var bedLine, out _);
+                Pc410Device ir = new(ci), bed = new(cb);
+                bedLine.OnFrame = f => bedLine.Sent("OS=>0002") > 0 ? Fault.LoseRequest : Fault.None; // goes silent with the start
+                var ex = Catch<Pc410Exception>(() => PatternPair.Start(ir, bed, 0));
+                True(ex.Message.Contains("every program stopped: Bed Heat"), ex.Message);
+                Eq(ProgramState.Idle, ir.ReadState());
+                True(irLine.When("OS=>0000") < bedLine.When("OS=>0000"), "the IR's Stop went out first");
+            });
+
+            Run("A start is refused while a program is on hold: Run would carry on with that one", () => {
+                using var c = NewSim(out _);
+                var dev = new Pc410Device(c);
+                dev.Start(0);
+                dev.Hold();
+                True(Catch<Pc410Exception>(() => PatternPair.Start(dev, null, 0)).Message.Contains("on hold"), "says why");
+                Eq(ProgramState.Hold, dev.ReadState());
+                dev.Stop();
+            });
+
+            Run("An error on one of two controllers says which one", () => {
+                using var ci = NewSim(out _);
+                using var cb = NewFaulty(out var bedLine, out _);
+                Pc410Device ir = new(ci), bed = new(cb);
+                bedLine.OnFrame = f => Fault.LoseRequest;
+                var ex = Catch<NamedControllerException>(() => PatternPair.Read(ir, bed, 0, null, CancellationToken.None));
+                Eq("Bed Heat", ex.ControllerName);
+                True(DeviceService.Describe(ex).StartsWith("Bed Heat: The controller did not answer"), DeviceService.Describe(ex));
+            });
+
+            Run("Stop before the first step is written leaves the pattern as it was", () => {
+                using var c = NewSim(out _);
+                var dev = new Pc410Device(c);
+                var p = new ReflowProfile { Holdback = 5 };
+                p.Steps.Add(new ProfileStep(1, 100, 10));
+                using var cts = new CancellationTokenSource();
+                Throws<OperationCanceledException>(() => dev.UploadProfile(p, 0, UnusedStepMode.Zeros, true,
+                    new SyncProgress(o => { if (o.Text.Contains("holdback")) cts.Cancel(); }), cts.Token));
+                Eq(3, dev.DownloadProfile(0, null, CancellationToken.None).Steps.Count); // the simulator's demo pattern
+            });
+
+            Run("Verifying compares each value to the decimals it was written with", () => {
+                False(Pc410Device.ValuesMatch("0.05", "0", 2), "a ramp that was rounded away");
+                False(Pc410Device.ValuesMatch("0.25", "0.2", 2), "a ramp cut to one decimal");
+                True(Pc410Device.ValuesMatch("0.25", "0.25", 2), "same");
+                True(Pc410Device.ValuesMatch("160.5", "160.50", 1), "a target in another format");
+                False(Pc410Device.ValuesMatch("0.05", "0", ControllerUnits.MinutesBased.DwellDecimals), "a hold of 3 s in minutes");
+            });
+
+            Run("A reading that's missed a few times is asked for again within 2 s once it has answered", () => {
+                using var c = NewSim(out var sim);
+                c.ResponseTimeoutMs = 60;
+                var dev = new Pc410Device(c);
+                True(dev.ReadTelemetry(in2: true).Pv2.HasValue, "answered");
+                sim.HideBedInput = true;
+                for (int i = 0; i < 4; i++) dev.ReadTelemetry(in2: true);
+                sim.HideBedInput = false;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                True(WaitFor(() => dev.ReadTelemetry(in2: true).Pv2.HasValue, 4000), "comes back");
+                True(sw.ElapsedMilliseconds < 2600, $"after {sw.ElapsedMilliseconds} ms (the bed control bridges 5 s)");
+            });
+
+            Run("The end of a program isn't taken for its first step", () => {
+                using var c = NewFaulty(out var line, out var sim);
+                var dev = new Pc410Device(c);
+                var p = new ReflowProfile();
+                p.Steps.Add(new ProfileStep(2, 100, 10));
+                p.Steps.Add(new ProfileStep(1, 150, 10));
+                dev.UploadProfile(p, 1, UnusedStepMode.Zeros, false, null, CancellationToken.None);
+                dev.Start(1);
+                sim.Advance(60);
+                Eq(2, dev.ReadTelemetry().Segment);
+                // It ends just after the program state was read: SE says 0, which is also the first segment of one that runs.
+                line.OnFrame = f => {
+                    if (f != "SE?") return Fault.None;
+                    line.OnFrame = null;
+                    sim.Advance(5000);
+                    return Fault.None;
+                };
+                var t = dev.ReadTelemetry();
+                Eq(ProgramState.Idle, t.State);
+                Eq(0, t.Segment);
+            });
+
+            Run("One lost reply doesn't make a limit, a setting or auto-tune look missing", () => {
+                using var c = NewFaulty(out var line, out var sim, retries: 0);
+                var dev = new Pc410Device(c);
+                line.OnFrame = f => f is "HS?" or "XP?" or "XS?" && line.Sent(f) == 1 ? Fault.LoseReply : Fault.None;
+                Eq(260.0, dev.ReadSetpointLimits().High);
+                Eq(10.0, dev.ReadSetting(TuningCatalog.Proportional));
+                Eq(false, dev.ReadAutoTune());
+                sim.MissingParameters.Add("TD");
+                Eq(null, dev.ReadSetting(TuningCatalog.Derivative));
+                int asked = line.Sent("TD?");
+                dev.ReadSetting(TuningCatalog.Derivative);
+                Eq(asked, line.Sent("TD?")); // found out once
+            });
+
+            Run("A late answer isn't taken for the one to the next command", () => {
+                using var c = NewFaulty(out var line, out _, retries: 1);
+                c.ResponseTimeoutMs = 120;
+                // Both attempts are answered, but too late for the first one: its answer comes in during the second, and the
+                // second's while the next command would be waiting for its own.
+                line.OnFrame = f => f == "SP?" ? Fault.Late : Fault.None;
+                line.LateMs = 220;
+                c.ReadNumber("SP");
+                line.OnFrame = null;
+                for (int i = 0; i < 3; i++) True(c.ReadNumber("PV") > 0, "the right parameter, at once");
+                Eq(3, line.Sent("PV?"));
+            });
+
+            Run("Units changed while connecting are the ones that are used", () => {
+                var device = new DeviceService();
+                try {
+                    var connecting = device.ConnectAsync(new ConnectionOptions { UseSimulator = true });
+                    device.SetUnits(ControllerUnits.MinutesBased);
+                    connecting.Wait();
+                    Eq(RampUnit.PerMinute, device.RunAsync(d => d.Units.Ramp).Result);
+                } finally {
+                    device.Dispose();
+                }
+            });
+
+            Run("Disconnecting doesn't wait for a controller that doesn't answer", () => {
+                var device = new DeviceService();
+                device.ConnectAsync(new ConnectionOptions { UseSimulator = true, ResponseTimeoutMs = 300, Retries = 5 }).Wait();
+                var slow = device.RunAsync(d => {
+                    for (int i = 0; i < 5; i++) d.Client.Read("zz");
+                });
+                Thread.Sleep(100);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                device.Dispose();
+                True(sw.ElapsedMilliseconds < 800, $"took {sw.ElapsedMilliseconds} ms");
+                Throws<AggregateException>(slow.Wait);
+            });
+
+            Run("Console: a checksum that equals a control code is shown as a number", () => {
+                var f = Pc410Protocol.BuildReadResponse("SP", "81.2");
+                Eq(Pc410Protocol.NAK, f[f.Length - 1]);
+                Eq("<STX>SP81.2<ETX>[15]", Pc410Protocol.Describe(f, 0, f.Length));
+            });
+
+            Run("RS485 echo without an answer is a missing answer", () => {
+                var echo = new EchoTransport(new ScriptedTransport());
+                echo.Open();
+                using var c = new Pc410Client(echo, 1) { ResponseTimeoutMs = 60, Retries = 0 };
+                Throws<Pc410TimeoutException>(() => c.Write("SL", "50"));
+                Throws<Pc410TimeoutException>(() => c.Read("PV"));
+            });
+
+            Run("A pattern whose holds or ramps were changed elsewhere isn't the saved one any more", () => {
+                var p = ProfilePresets.All[0].Create();
+                var saved = PatternSync.From(1, p);
+                True(saved.Matches(p) && saved.MatchesPair(p), "unchanged");
+                p.Steps[0].HoldSeconds += 2;
+                p.Steps[0].RampRate += 0.004;
+                True(saved.Matches(p) && saved.MatchesPair(p), "rounded by the controller");
+                p.Steps[0].HoldSeconds = 900;
+                False(saved.Matches(p) || saved.MatchesPair(p), "another hold");
+                p = ProfilePresets.All[0].Create();
+                p.Steps[1].RampRate = 3;
+                False(saved.Matches(p) || saved.MatchesPair(p), "another ramp");
+                p = ProfilePresets.All[0].Create();
+                p.Steps[1].BedRampRate = 3;
+                True(saved.Matches(p), "a single PC410 doesn't hold the bed's ramps");
+                False(saved.MatchesPair(p), "a second one does");
+                saved.HoldList = saved.IrRampList = "";
+                p.Steps[1].HoldSeconds = 500;
+                True(saved.Matches(p), "written by an older version: only what it saved is compared");
+            });
+
+            Run("The same program: what counts, and what a controller's rounding explains", () => {
+                ReflowProfile a = ProfilePresets.All[0].Create(), b = ProfilePresets.All[0].Create();
+                b.Name = "Other name";
+                b.Steps[0].RampRate += 0.004;
+                True(ProfileMath.SameProgram(a, b, true), "a name and a rounded ramp don't matter");
+                b.Steps[0].BedTarget += 40;
+                b.Steps[0].BedRampRate += 1;
+                True(ProfileMath.SameProgram(a, b, false), "the bed doesn't count without a bed heater");
+                False(ProfileMath.SameProgram(a, b, true), "but it does with one");
+                False(ProfileMath.SameProgram(a, null, false), "nothing known");
+                b = ProfilePresets.All[0].Create();
+                b.Steps[2].Target += 5;
+                False(ProfileMath.SameProgram(a, b, false), "another target");
+            });
+
+            Run("Pattern comparison includes the waits and the bed holdback with a bed heater", () => {
+                ReflowProfile a = ProfilePresets.All[0].Create(), b = ProfilePresets.All[0].Create();
+                b.Steps[1].WaitForBed = b.Steps[1].WaitForIr = false;
+                b.BedHoldback = 30;
+                (b.Steps[0].BedRampRate, b.Steps[0].RampRate) = (a.Steps[0].BedRampRate, a.Steps[0].RampRate + 0.01);
+                Eq(1, ProfileMath.Differences(a, b, false).Count);
+                var with = ProfileMath.Differences(a, b, true);
+                Eq(3, with.Count);
+                True(with.Any(d => d.Contains("waits: editor for bed and IR, pattern none")), string.Join(" | ", with));
+                True(with.Any(d => d.Contains("1.01 °C/s")), string.Join(" | ", with));
+            });
+
+            Run("Values that aren't numbers, or can't be, don't get through", () => {
+                var s = new AppSettings { MaxTemperature = double.NaN, PreviewStartTemperature = double.NaN, SimulatorSpeed = double.NaN, SettingsVersion = 2 };
+                s.Bed.MaxTemperature = double.NaN;
+                s.Bed.Switching.ProportionalBand = double.NaN;
+                s.Sanitize();
+                Eq(260.0, s.MaxTemperature);
+                Eq(260.0, s.Bed.MaxTemperature);
+                Eq(25.0, s.PreviewStartTemperature);
+                Eq(1.0, s.SimulatorSpeed);
+                Eq(15.0, s.Bed.Switching.ProportionalBand);
+                var p = new ReflowProfile();
+                p.Steps.Add(new ProfileStep(1, double.NaN, 10));
+                True(p.Validate(260).Any(), "a target that isn't a number");
+                Eq("999:00:00", ProfileMath.FormatDuration(1e13));
+            });
+
+            Run("Notes pasted from another program can be saved", () => {
+                var p = ProfilePresets.All[0].Create();
+                p.Notes = "First line\vsecond line\u0001 \U0001F525";
+                string path = Path.Combine(Path.GetTempPath(), "reflowlink_test_" + Guid.NewGuid().ToString("N") + ReflowProfile.FileExtension);
+                try {
+                    p.Save(path);
+                    Eq("First line\nsecond line \U0001F525", ReflowProfile.Load(path).Notes);
+                } finally {
+                    File.Delete(path);
+                }
+            });
+
+            Run("A file that can't be replaced stays as it was", () => {
+                string folder = Path.Combine(Path.GetTempPath(), "reflowlink_test_" + Guid.NewGuid().ToString("N"));
+                string path = Path.Combine(folder, "a.txt");
+                try {
+                    SafeFile.Write(path, f => f.WriteByte((byte)'1'));
+                    // No such folder for the backup: neither the swap nor the copy can work.
+                    Throws<DirectoryNotFoundException>(() => SafeFile.Write(path, f => f.WriteByte((byte)'2'), Path.Combine(folder, "missing", "a.bak")));
+                    Eq("1", File.ReadAllText(path));
+                    Eq(1, Directory.GetFiles(folder).Length);
+                    SafeFile.Write(path, f => f.WriteByte((byte)'3'), path + ".bak");
+                    Eq("3", File.ReadAllText(path));
+                    Eq("1", File.ReadAllText(path + ".bak"));
+                } finally {
+                    Directory.Delete(folder, true);
+                }
+            });
+
+            Run("CSV recordings of a fast simulator count its process time, and can be read while they're written", () => {
+                string folder = Path.Combine(Path.GetTempPath(), "reflowlink_test_" + Guid.NewGuid().ToString("N"));
+                try {
+                    using var r = new CsvRecorder(folder, "fast", timeScale: 10);
+                    var start = DateTime.Now;
+                    r.Write(new Telemetry { Time = start, Pv = 25, State = ProgramState.Running });
+                    r.Write(new Telemetry { Time = start.AddSeconds(3), Pv = 60, State = ProgramState.Running });
+                    var run = RecordedRun.Load(r.FilePath); // still being recorded to
+                    Eq(30.0, run.Ir[1].Time, 0.11);
+                } finally {
+                    Directory.Delete(folder, true);
+                }
+            });
+
+            Run("Updates: a long paragraph in the release notes is cut, not left out", () => {
+                string text = UpdateChecker.Summary(string.Join(" ", Enumerable.Repeat("word", 300)));
+                True(text.Length is > 400 and < 510 && text.EndsWith("word …"), text);
             });
 
             Run("Constant temperature: written as 8 holds, saved with the profile's own steps", () => {
@@ -2007,10 +2708,171 @@ namespace ReflowLink.Tests {
 
         // ------------------------------------------------------------------ helpers
 
+        /// <summary>The IR heats quickly and the bed slowly: with Wait for Bed on step 1, the IR soon waits for the bed.</summary>
+        private static ReflowProfile SlowBed() {
+            var p = new ReflowProfile { Name = "Slow bed", Holdback = 5, BedHoldback = 5 };
+            p.Steps.Add(new ProfileStep(5, 100, 5) { BedTarget = 60, BedRampRate = 0.2, WaitForBed = true, WaitForIr = true });
+            p.Steps.Add(new ProfileStep(3, 120, 600) { BedTarget = 70, BedRampRate = 0.5 });
+            return p;
+        }
+
+        /// <summary>
+        /// The connections, coordinator and bed switch as the app sets them up, with simulators at 10x speed that have a
+        /// profile in pattern 0. The simulators keep running when a connection is closed.
+        /// </summary>
+        private sealed class Rig : IDisposable {
+            private readonly ConnectionOptions _options = new() { UseSimulator = true, SimulatorSpeed = 10, PollIntervalMs = 200, ResponseTimeoutMs = 100, Retries = 1 };
+            private readonly bool _dual;
+            private readonly ReflowProfile _profile;
+
+            public Rig(BedMode mode, ReflowProfile profile) {
+                _dual = mode == BedMode.SecondPc410;
+                _profile = profile;
+                var settings = new AppSettings { StationId = StationCatalog.DefaultId };
+                settings.Bed.Mode = mode;
+                settings.Bed.Switching.CycleSeconds = 4;
+                settings.SetSync(0, profile);
+                State = new ReflowLink.UI.AppState(settings, Ir, Bed);
+                Ir.NewSimulator = _ => IrSim;
+                Bed.NewSimulator = _ => BedSim;
+                Ir.ConnectAsync(_options).Wait();
+                if (_dual) Bed.ConnectAsync(_options).Wait();
+                DeviceService.RunBothAsync(Ir, _dual ? Bed : Ir, (a, b) =>
+                    PatternPair.Write(a, _dual ? b : null, profile, 0, UnusedStepMode.Zeros, true, null, CancellationToken.None)).Wait();
+                State.SetSlotProfile(0, profile);
+                Thread.Sleep(500);
+            }
+
+            public DeviceService Ir { get; } = new();
+            public DeviceService Bed { get; } = new();
+            public SimulatedPc410 IrSim { get; } = new(1, 10);
+            public SimulatedPc410 BedSim { get; } = new(1, 10);
+            public ReflowLink.UI.AppState State { get; }
+            public SyncCoordinator Sync => State.Sync;
+
+            public void Both(Action<Pc410Device> action) {
+                Ir.RunAsync(d => { action(d); return true; }).Wait();
+                if (_dual) Bed.RunAsync(d => { action(d); return true; }).Wait();
+            }
+
+            public void Start() {
+                Sync.Reset();
+                Sync.Sync = State.Settings.SyncFor(0);
+                Both(d => d.Start(0));
+                True(WaitFor(() => Ir.Last?.State == ProgramState.Running && (!_dual || Bed.Last?.State == ProgramState.Running), 3000), "running");
+                Sync.RunStarted();
+            }
+
+            public void RunToWait() {
+                Start();
+                True(WaitFor(() => Sync.IrWaiting && Ir.Last.State == ProgramState.Hold, 10000), "the IR waits for the bed");
+            }
+
+            /// <summary>Lets the bed reach step 1's set temperature at once.</summary>
+            public void HeatBed() {
+                if (_dual) BedSim.Advance(400);
+                else State.BedSwitch.Plan.Advance(400, IrSim.BedTemperature = _profile.Steps[0].BedTarget, false, _ => false);
+            }
+
+            public void ConnectAgain() => Ir.ConnectAsync(_options).Wait();
+
+            /// <summary>What somebody does at the station itself: nothing in the app knows about it.</summary>
+            public void OnPanel(SimulatedPc410 sim, Action<Pc410Device> press) => (sim == IrSim ? Ir : Bed).RunAsync(d => { press(d); return true; }).Wait();
+
+            /// <summary>The same while the connection is down.</summary>
+            public void AtStation(SimulatedPc410 sim, Action<Pc410Device> press) =>
+                press(new Pc410Device(new Pc410Client(sim, sim.Address) { ResponseTimeoutMs = 150, Retries = 8 }));
+
+            /// <summary>What the Top IR's program does, also while it isn't connected.</summary>
+            public ProgramState IrState() {
+                if (Ir.State == LinkStatus.Connected) return Ir.RunAsync(d => d.ReadState()).Result;
+                IrSim.Open();
+                try {
+                    return new Pc410Device(new Pc410Client(IrSim, IrSim.Address) { ResponseTimeoutMs = 150, Retries = 1 }).ReadState();
+                } finally {
+                    IrSim.Close();
+                }
+            }
+
+            public void Dispose() {
+                Ir.Dispose();
+                Bed.Dispose();
+            }
+        }
+
         private static Pc410Client NewSim(out SimulatedPc410 sim) {
             sim = new SimulatedPc410(1);
             sim.Open();
             return new Pc410Client(sim, 1) { ResponseTimeoutMs = 150, Retries = 1 };
+        }
+
+        /// <summary>What happens to one frame on its way.</summary>
+        private enum Fault {
+            None,
+            /// <summary>Arrives with a wrong checksum.</summary>
+            Damage,
+            /// <summary>Never arrives.</summary>
+            LoseRequest,
+            /// <summary>Arrives, but the reply doesn't.</summary>
+            LoseReply,
+            /// <summary>Confirmed, without having any effect.</summary>
+            AckOnly,
+            /// <summary>The reply takes <see cref="FaultyTransport.LateMs"/>.</summary>
+            Late,
+        }
+
+        /// <summary>A line that does something to chosen frames ("PV?" is a read, "OS=>0000" a write), and remembers them.</summary>
+        private sealed class FaultyTransport(ITransport inner) : ITransport {
+            private readonly List<(string Frame, DateTime Time)> _frames = [];
+            private readonly Queue<(DateTime Due, byte Value)> _replies = new();
+            public Func<string, Fault> OnFrame { get; set; }
+            public int LateMs { get; set; }
+
+            public int Sent(string frame) { lock (_frames) return _frames.Count(f => f.Frame == frame); }
+            public DateTime When(string frame) { lock (_frames) return _frames.First(f => f.Frame == frame).Time; }
+
+            public string Name => "faulty";
+            public bool IsOpen => inner.IsOpen;
+            public void Open() => inner.Open();
+            public void Close() => inner.Close();
+            /// <summary>Clears what has arrived; what's still under way comes in later.</summary>
+            public void DiscardInput() { while (_replies.Count > 0 && _replies.Peek().Due <= DateTime.Now) _replies.Dequeue(); }
+
+            public void Write(byte[] data) {
+                string f = Ascii(data);
+                f = data[5] == Pc410Protocol.STX ? $"{f.Substring(6, 2)}={f.Substring(8, f.Length - 10)}" : f.Substring(5, 2) + "?";
+                lock (_frames) _frames.Add((f, DateTime.Now));
+                var fault = OnFrame?.Invoke(f) ?? Fault.None;
+                if (fault == Fault.LoseRequest) return;
+                var due = DateTime.Now.AddMilliseconds(fault == Fault.Late ? LateMs : 0);
+                if (fault == Fault.AckOnly) {
+                    _replies.Enqueue((due, Pc410Protocol.ACK));
+                    return;
+                }
+                if (fault == Fault.Damage) (data = [.. data])[data.Length - 1] ^= 0x03;
+                inner.DiscardInput();
+                inner.Write(data);
+                for (int b; (b = inner.ReadByte(1)) >= 0;)
+                    if (fault != Fault.LoseReply) _replies.Enqueue((due, (byte)b));
+            }
+
+            public int ReadByte(int timeoutMs) {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (true) {
+                    if (_replies.Count > 0 && _replies.Peek().Due <= DateTime.Now) return _replies.Dequeue().Value;
+                    if (sw.ElapsedMilliseconds >= timeoutMs) return -1;
+                    Thread.Sleep(2);
+                }
+            }
+
+            public void Dispose() => inner.Dispose();
+        }
+
+        private static Pc410Client NewFaulty(out FaultyTransport line, out SimulatedPc410 sim, int retries = 1) {
+            sim = new SimulatedPc410(1);
+            line = new FaultyTransport(sim);
+            line.Open();
+            return new Pc410Client(line, 1) { ResponseTimeoutMs = 100, Retries = retries };
         }
 
         /// <summary>Answers every request with the same fixed bytes.</summary>

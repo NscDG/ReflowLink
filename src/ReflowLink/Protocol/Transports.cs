@@ -41,7 +41,7 @@ namespace ReflowLink.Protocol {
                 ReadBufferSize = 4096,
                 WriteBufferSize = 2048,
             };
-            Name = $"{s.PortName} · {s.BaudRate} {s.DataBits}{ParityChar(s.Parity)}{(s.StopBits == StopBits.Two ? 2 : 1)}";
+            Name = $"{s.PortName}, {s.BaudRate} {s.DataBits}{ParityChar(s.Parity)}{(s.StopBits == StopBits.Two ? 2 : 1)}";
         }
 
         private static char ParityChar(Parity p) {
@@ -127,6 +127,8 @@ namespace ReflowLink.Protocol {
     /// </summary>
     public sealed class BusWaiters {
         internal int Count;
+        /// <summary>Stops among them (see <see cref="Pc410Client.AnnounceStop"/>): everything else gives way at its next request.</summary>
+        internal int Stops;
     }
 
     /// <summary>

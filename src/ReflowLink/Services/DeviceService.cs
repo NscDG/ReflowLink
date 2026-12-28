@@ -46,6 +46,11 @@ namespace ReflowLink.Services {
         public SetpointLimits ControllerLimits { get; private set; }
         public string LastError { get; private set; } = "";
         public int PollIntervalMs { get; set; } = 500;
+        /// <summary>
+        /// Longest time between readings, whatever <see cref="PollIntervalMs"/> says: what ReflowLink regulates itself (the
+        /// bed of a single PC410) is only switched when a reading arrives.
+        /// </summary>
+        public int LongestPollIntervalMs { get; set; } = int.MaxValue;
 
         private volatile bool _readIn2, _readAlarm2;
 
@@ -60,18 +65,30 @@ namespace ReflowLink.Services {
 
         public bool IsConnected => State is LinkStatus.Connected or LinkStatus.NoResponse;
 
+        /// <summary>Serial port of the connection (also remembered for a simulator, which doesn't use it).</summary>
+        public string PortName { get; private set; } = "";
+
+        /// <summary>Connected (not to a simulator) through this port to this address, whatever the settings say by now.</summary>
+        public bool IsConnectedAt(string portName, int address) =>
+            IsConnected && !IsSimulator && Address == address && string.Equals(PortName, portName, StringComparison.OrdinalIgnoreCase);
+
         public event EventHandler StateChanged;
         public event Action<Telemetry> TelemetryReceived;
         public event Action<TrafficEntry> Traffic;
         public event Action<ProgramState, ProgramState> ProgramStateChanged;
 
+        /// <summary>Makes the simulator for a connection. (Replaced by tests that connect again to a controller that kept running.)</summary>
+        internal Func<ConnectionOptions, SimulatedPc410> NewSimulator { get; set; } =
+            s => new SimulatedPc410(s.Address, s.SimulatorSpeed, s.Units, s.SimulatorLimit);
+
         public async Task ConnectAsync(ConnectionOptions s) {
             if (IsConnected || State == LinkStatus.Connecting) return;
+            _units = s.Units;
             SetState(LinkStatus.Connecting);
             try {
                 ITransport transport;
                 if (s.UseSimulator) {
-                    transport = new SimulatedPc410(s.Address, s.SimulatorSpeed, s.Units, s.SimulatorLimit);
+                    transport = NewSimulator(s);
                 } else {
                     if (string.IsNullOrWhiteSpace(s.PortName)) throw new InvalidOperationException("Select a serial port first.");
                     // Shared: a second PC410 may sit on the same port at another address.
@@ -112,10 +129,12 @@ namespace ReflowLink.Services {
 
                 _client = client;
                 _device = device;
+                device.Units = _units;
                 LinkName = transport.Name;
                 IsSimulator = s.UseSimulator;
                 TimeScale = s.UseSimulator ? Math.Max(1, s.SimulatorSpeed) : 1;
                 Address = s.Address;
+                PortName = s.PortName;
                 ActivePattern = pattern;
                 ControllerLimits = limits;
                 // Keep the limits current: every profile write and start check reads them again.
@@ -138,6 +157,7 @@ namespace ReflowLink.Services {
         }
 
         public static string Describe(Exception ex) {
+            if (ex is NamedControllerException named) return $"{named.ControllerName}: {Describe(named.InnerException)}";
             if (ex is Pc410PortException)
                 return ex.Message + " Check the USB adapter, then disconnect and connect again (both controllers, if they share this port).";
             if (ex is Pc410TimeoutException)
@@ -162,6 +182,7 @@ namespace ReflowLink.Services {
             ControllerLimits = default;
             _lastState = ProgramState.Unknown;
             _lastFull = null;
+            _lastStateTime = DateTime.MinValue;
             SetState(LinkStatus.Disconnected);
         }
 
@@ -180,6 +201,31 @@ namespace ReflowLink.Services {
 
         public Task RunAsync(Action<Pc410Device> op) => RunAsync<bool>(d => { op(d); return true; });
 
+        /// <summary>Like <see cref="RunAsync{T}"/>, for a request nobody waits for: polls aren't cut short for it.</summary>
+        public Task<T> RunInBackgroundAsync<T>(Func<Pc410Device, T> op) {
+            var d = _device ?? throw new InvalidOperationException("Not connected.");
+            return Task.Run(() => { lock (d.Client.SyncRoot) return op(d); });
+        }
+
+        /// <summary>
+        /// Runs a Stop, or switches the bed off: from this moment everything else that uses the bus gives way at its next
+        /// request, instead of finishing first.
+        /// </summary>
+        public Task<T> RunStopAsync<T>(Func<Pc410Device, T> op) {
+            var d = _device ?? throw new InvalidOperationException("Not connected.");
+            var announced = d.Client.AnnounceStop();
+            return Task.Run(() => {
+                try {
+                    using var context = Pc410Client.StopContext();
+                    lock (d.Client.SyncRoot) return op(d);
+                } finally {
+                    announced.Dispose();
+                }
+            });
+        }
+
+        public Task RunStopAsync(Action<Pc410Device> op) => RunStopAsync<bool>(d => { op(d); return true; });
+
         /// <summary>
         /// Runs an operation on two controllers with both locked on the same thread (the first one first). Monitor locks
         /// belong to a thread, so nesting two <see cref="RunAsync{T}"/> calls could deadlock.
@@ -189,6 +235,7 @@ namespace ReflowLink.Services {
             var b = second?._device;
             if (second != null && b == null) throw new InvalidOperationException("Not connected.");
             return Task.Run(() => {
+                using var held = b == null ? null : Pc410Client.Holding(a.Client, b.Client);
                 var waitingA = a.Client.WaitingForBus();
                 var waitingB = b?.Client.WaitingForBus();
                 try {
@@ -207,12 +254,16 @@ namespace ReflowLink.Services {
             });
         }
 
-        /// <summary>Applies new controller units (station changed while connected).</summary>
+        /// <summary>
+        /// Applies new controller units (station changed while connected). An operation that's running finishes with the
+        /// units it started with, so this doesn't have to wait for it (it would freeze the window, Stop included).
+        /// </summary>
         public void SetUnits(ControllerUnits units) {
-            var d = _device;
-            if (d == null) return;
-            lock (d.Client.SyncRoot) d.Units = units;
+            _units = units; // also for a connection that's being made right now
+            _device?.Units = units;
         }
+
+        private ControllerUnits _units;
 
         public void PollNow() {
             try { _wake.Set(); } catch (ObjectDisposedException) { }
@@ -237,7 +288,9 @@ namespace ReflowLink.Services {
             _session = null;
             s?.Running = false;
             try { _wake.Set(); } catch (ObjectDisposedException) { }
-            // Closing the port first makes any blocking read return immediately.
+            // Closing the port ends a read that's waiting. A port shared with the other controller stays open: that read then runs
+            // out by itself, and nothing more is asked after it.
+            client?.Abandon();
             try { client?.Transport.Close(); } catch { }
             var t = _pollThread;
             _pollThread = null;
@@ -263,6 +316,8 @@ namespace ReflowLink.Services {
                     failures = 0;
                     cycle++;
                     if (session.Running) Post(() => { if (session.Running) Deliver(t); });
+                } catch (OperationCanceledException) {
+                    // Gave way to a Stop before it had a reading: that says nothing about the link.
                 } catch (Exception ex) {
                     if (!session.Running) break;
                     failures++;
@@ -272,12 +327,17 @@ namespace ReflowLink.Services {
                     }
                 }
                 if (!session.Running) break;
-                int wait = PollIntervalMs - (int)sw.ElapsedMilliseconds;
+                // For a simulator that runs faster, the longest time is that much shorter.
+                int wait = Math.Min(PollIntervalMs, (int)(LongestPollIntervalMs / TimeScale)) - (int)sw.ElapsedMilliseconds;
                 try { _wake.WaitOne(Math.Max(failures > 0 ? 400 : 30, wait)); } catch (ObjectDisposedException) { break; }
             }
         }
 
+        /// <summary>The program state that was read last; unknown until the first one of a connection.</summary>
+        public ProgramState Program => _lastState;
+
         private Telemetry _lastFull;
+        private DateTime _lastStateTime = DateTime.MinValue;
 
         private void Deliver(Telemetry t) {
             // A poll cut short for a command has PV only: show the rest of the last complete poll (up to 3 s old) rather
@@ -287,12 +347,16 @@ namespace ReflowLink.Services {
                 t.Op ??= _lastFull.Op;
                 t.StatusWord ??= _lastFull.StatusWord;
                 t.Segment ??= _lastFull.Segment;
-                if (t.State == ProgramState.Unknown) {
-                    t.State = _lastFull.State;
-                    t.Os ??= _lastFull.Os;
-                }
             } else if (!t.Partial) {
                 _lastFull = t;
+            }
+            if (t.State != ProgramState.Unknown) {
+                _lastStateTime = t.Time;
+            } else if (t.Partial && (t.Time - _lastStateTime).TotalSeconds <= 3) {
+                // From the last poll that read it, which can be a shortened one: the last complete poll may be from before
+                // the program started, and its "idle" would look like the end of the run.
+                t.State = _lastState;
+                t.OldState = true;
             }
             Last = t;
             if (t.Pattern.HasValue) ActivePattern = t.Pattern;

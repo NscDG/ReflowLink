@@ -18,7 +18,8 @@ namespace ReflowLink.UI {
         private readonly Func<bool> _canShow;
         private readonly Timer _timer = new() { Interval = 3000 };
         private UpdateInfo _pending;
-        private bool _checking;
+        // _asked: the user wants to know what the check finds.
+        private bool _checking, _asked;
 
         /// <param name="canShow">True when a notice may open now (no run, no operation, no other dialog).</param>
         public UpdateNotifier(AppState state, Form owner, Func<bool> canShow) {
@@ -31,46 +32,58 @@ namespace ReflowLink.UI {
         /// <summary>At start-up: asks GitHub at most once a day, silently, and only if the user hasn't switched it off.</summary>
         public void CheckOnStartup() {
             var s = _state.Settings;
-            if (!s.CheckForUpdates || (DateTime.Now - s.LastUpdateCheck).TotalHours < 20) return;
-            _ = RunAsync(manual: false);
+            // (A last check in the future, from a clock that was wrong, doesn't count.)
+            if (!s.CheckForUpdates || (DateTime.Now - s.LastUpdateCheck).TotalHours is >= 0 and < 20) return;
+            _ = RunAsync();
         }
 
         /// <summary>"Check for updates" in Settings: always asks, and always says what it found.</summary>
-        public Task CheckNowAsync() => RunAsync(manual: true);
+        public Task CheckNowAsync() {
+            _asked = true;
+            _state.SetStatus("Checking for updates…");
+            // The start-up check can still be on its way (up to 10 s without internet): it then answers this one.
+            return _checking ? Task.CompletedTask : RunAsync();
+        }
 
-        private async Task RunAsync(bool manual) {
-            if (_checking) return;
+        private async Task RunAsync() {
             _checking = true;
+            UpdateInfo info = null;
+            Exception error = null;
             try {
-                if (manual) _state.SetStatus("Checking for updates…");
-                var info = await UpdateChecker.CheckAsync();
-                _state.Settings.LastUpdateCheck = DateTime.Now;
-                _state.Settings.Save();
-                if (info == null) {
-                    AppLog.Info($"Update check: {UpdateChecker.Current} is the latest version");
-                    if (manual) {
-                        _state.SetStatus("ReflowLink is up to date", StatusKind.Success);
-                        DarkDialog.Show(_owner, "ReflowLink is up to date", $"You have the latest version ({UpdateChecker.Current}).", DialogTone.Info, ["OK"]);
-                    }
-                } else if (manual) {
-                    Show(info);
-                } else if (string.Equals(info.Tag, _state.Settings.SkippedUpdate, StringComparison.OrdinalIgnoreCase)) {
-                    AppLog.Info($"Update check: {info.Tag} is available but was skipped");
-                } else {
-                    _pending = info;
-                    ShowPendingIfIdle();
-                }
+                info = await UpdateChecker.CheckAsync();
             } catch (Exception ex) {
+                error = ex.GetBaseException();
+            }
+            // Only looked at now: the button can have been pressed since the check started.
+            bool asked = _asked;
+            _checking = _asked = false;
+
+            if (error != null) {
                 // At start-up there may simply be no internet: say nothing then.
-                AppLog.Warning("Update check failed: " + ex.GetBaseException().Message);
-                if (manual) {
-                    _state.SetStatus("Couldn't check for updates", StatusKind.Warning);
-                    DarkDialog.Show(_owner, "Couldn't check for updates",
-                        $"GitHub couldn't be reached ({ex.GetBaseException().Message}). Check the internet connection, or look for new releases at:\n\n{UpdateChecker.ReleasesPage}",
-                        DialogTone.Warning, ["OK"]);
-                }
-            } finally {
-                _checking = false;
+                AppLog.Warning("Update check failed: " + error.Message);
+                if (!asked) return;
+                _state.SetStatus("Couldn't check for updates", StatusKind.Warning);
+                DarkDialog.Show(_owner, "Couldn't check for updates",
+                    $"GitHub couldn't be reached ({error.Message}). Check the internet connection, or look for new releases at:\n\n{UpdateChecker.ReleasesPage}",
+                    DialogTone.Warning, ["OK"]);
+                return;
+            }
+            _state.Settings.LastUpdateCheck = DateTime.Now;
+            _state.Settings.Save();
+            if (info == null) {
+                AppLog.Info($"Update check: {UpdateChecker.Current} is the latest version");
+                if (!asked) return;
+                _state.SetStatus("ReflowLink is up to date", StatusKind.Success);
+                DarkDialog.Show(_owner, "ReflowLink is up to date", $"You have the latest version ({UpdateChecker.Current}).", DialogTone.Info, ["OK"]);
+            } else if (asked) {
+                // Says the same as a notice from start-up that's still waiting for a quiet moment.
+                _pending = null;
+                Show(info);
+            } else if (string.Equals(info.Tag, _state.Settings.SkippedUpdate, StringComparison.OrdinalIgnoreCase)) {
+                AppLog.Info($"Update check: {info.Tag} is available but was skipped");
+            } else {
+                _pending = info;
+                ShowPendingIfIdle();
             }
         }
 
@@ -104,7 +117,7 @@ namespace ReflowLink.UI {
             } else if (r == 1) {
                 _state.Settings.SkippedUpdate = info.Tag;
                 _state.Settings.Save();
-                _state.SetStatus($"ReflowLink {info.Version} skipped: it won't be offered again at start-up", StatusKind.Normal);
+                _state.SetStatus($"ReflowLink {info.Version} skipped: it won't be offered again at start-up");
             }
         }
     }

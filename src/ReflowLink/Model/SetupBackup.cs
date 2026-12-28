@@ -10,10 +10,14 @@ using System.Xml;
 using System.Xml.Serialization;
 
 namespace ReflowLink.Model {
-    /// <summary>A profile file kept in a backup, with the name it had.</summary>
+    /// <summary>A profile file kept in a backup, with the name it had (and its folder below the Profiles folder, if any).</summary>
     public sealed class BackupProfile {
         [XmlAttribute("file")] public string FileName { get; set; } = "";
         public ReflowProfile Profile { get; set; }
+
+        /// <summary>Where the profile is on this PC after restoring it. Not saved.</summary>
+        [XmlIgnore]
+        public string RestoredPath { get; set; }
     }
 
     /// <summary>What restoring the profiles of a backup did.</summary>
@@ -53,14 +57,13 @@ namespace ReflowLink.Model {
             };
             // Paths belong to this PC (and show the Windows user name): keep only the name of the last profile.
             b.Settings.LogFolder = "";
-            b.Settings.LastProfilePath = NameOnly(settings.LastProfilePath);
+            b.Settings.LastProfilePath = profilesFolder != null && settings.LastProfilePath?.StartsWith(profilesFolder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) == true
+                ? settings.LastProfilePath.Substring(profilesFolder.Length + 1) : NameOnly(settings.LastProfilePath);
             if (profilesFolder != null && Directory.Exists(profilesFolder)) {
-                foreach (var file in Directory.GetFiles(profilesFolder).Where(IsProfileFile).OrderBy(f => f, StringComparer.OrdinalIgnoreCase)) {
-                    try {
-                        b.Profiles.Add(new BackupProfile { FileName = Path.GetFileName(file), Profile = ReflowProfile.Load(file) });
-                    } catch {
-                        b.Unreadable.Add(Path.GetFileName(file));
-                    }
+                foreach (var (file, profile) in ReadProfiles(profilesFolder)) {
+                    string name = file.Substring(profilesFolder.TrimEnd('\\', '/').Length + 1);
+                    if (profile != null) b.Profiles.Add(new BackupProfile { FileName = name, Profile = profile });
+                    else b.Unreadable.Add(name);
                 }
             }
             return b;
@@ -69,10 +72,24 @@ namespace ReflowLink.Model {
         public static bool IsProfileFile(string path) =>
             ProfileExtensions.Any(e => path.EndsWith(e, StringComparison.OrdinalIgnoreCase));
 
+        /// <summary>
+        /// The profile files in a folder and the folders in it. Profile is null for a file that can't be read. "Save as" also
+        /// offers .xml: those count when they hold a profile (another program's .xml is none of our business).
+        /// </summary>
+        private static IEnumerable<(string File, ReflowProfile Profile)> ReadProfiles(string folder) {
+            foreach (var file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.OrdinalIgnoreCase)) {
+                bool named = IsProfileFile(file);
+                if (!named && !file.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)) continue;
+                ReflowProfile p = null;
+                try { p = ReflowProfile.Load(file); } catch { }
+                if (p != null || named) yield return (file, p);
+            }
+        }
+
         /// <summary>Number of profile files in a folder (for the Backup page).</summary>
         public static int CountProfiles(string folder) {
             try {
-                return Directory.Exists(folder) ? Directory.GetFiles(folder).Count(IsProfileFile) : 0;
+                return Directory.Exists(folder) ? ReadProfiles(folder).Count() : 0;
             } catch {
                 return 0;
             }
@@ -99,37 +116,37 @@ namespace ReflowLink.Model {
 
         /// <summary>
         /// Writes the backup's profiles into <paramref name="folder"/>. A file that's already there with the same content is
-        /// left alone; one with the same name but other content is kept, and the imported one gets a new name.
+        /// left alone; one with the same name but other content is kept, and the imported one gets a new name (once: importing
+        /// the same backup again finds that copy).
         /// </summary>
         public ProfileRestoreResult RestoreProfiles(string folder) {
             Directory.CreateDirectory(folder);
             var result = new ProfileRestoreResult();
             foreach (var item in Profiles) {
                 string name = SafeName(item.FileName, item.Profile.Name);
-                string target = Path.Combine(folder, name);
-                if (File.Exists(target)) {
-                    if (SameProfile(target, item.Profile)) {
-                        result.AlreadyThere++;
-                        continue;
-                    }
-                    string stem = Path.GetFileNameWithoutExtension(name), ext = Path.GetExtension(name);
-                    int n = 1;
-                    do {
-                        target = Path.Combine(folder, $"{stem} (imported{(n > 1 ? " " + n : "")}){ext}");
-                        n++;
-                    } while (File.Exists(target));
-                    result.Renamed++;
-                } else {
-                    result.Added++;
+                string stem = Path.Combine(folder, Path.GetDirectoryName(name), Path.GetFileNameWithoutExtension(name)), ext = Path.GetExtension(name);
+                string target = stem + ext;
+                int n = 0;
+                while (File.Exists(target) && !SameProfile(target, item.Profile)) {
+                    n++;
+                    target = $"{stem} (imported{(n > 1 ? " " + n : "")}){ext}";
                 }
+                item.RestoredPath = target;
+                if (File.Exists(target)) {
+                    result.AlreadyThere++;
+                    continue;
+                }
+                if (n > 0) result.Renamed++;
+                else result.Added++;
                 item.Profile.Save(target);
             }
             return result;
         }
 
         /// <summary>
-        /// The backup's settings, made to fit this PC: the window stays where it is here, and the last profile points to
-        /// the restored file in this PC's profile folder (if it was in the backup).
+        /// The backup's settings, made to fit this PC: the window and the log folder stay as they are here, and the last
+        /// profile points to the file it was restored to (see <see cref="RestoreProfiles"/>). A pattern that's blocked here
+        /// stays blocked: the backup doesn't know that it was left half-written since.
         /// </summary>
         public AppSettings SettingsForThisPc(AppSettings current, string profilesFolder) {
             var s = Copy(Settings);
@@ -138,9 +155,11 @@ namespace ReflowLink.Model {
             s.WindowWidth = current.WindowWidth;
             s.WindowHeight = current.WindowHeight;
             s.WindowMaximized = current.WindowMaximized;
-            s.LogFolder = "";
-            string name = NameOnly(s.LastProfilePath);
-            string last = name.Length == 0 ? "" : Path.Combine(profilesFolder, name);
+            s.LogFolder = current.LogFolder;
+            s.BlockedPatterns = [.. (s.BlockedPatterns ?? []).Union(current.BlockedPatterns ?? []).OrderBy(p => p)];
+            string name = s.LastProfilePath ?? "";
+            string last = Profiles.FirstOrDefault(p => name.Length > 0 && string.Equals(p.FileName, name, StringComparison.OrdinalIgnoreCase))?.RestoredPath
+                ?? (name.Length == 0 ? "" : Path.Combine(profilesFolder, NameOnly(name)));
             s.LastProfilePath = last.Length > 0 && File.Exists(last) ? last : "";
             return s.Sanitize();
         }
@@ -149,11 +168,21 @@ namespace ReflowLink.Model {
         private static string NameOnly(string path) =>
             string.IsNullOrEmpty(path) ? "" : path.Substring(Math.Max(path.LastIndexOf('\\'), path.LastIndexOf('/')) + 1);
 
+        /// <summary>
+        /// A path below the profile folder for a name from a backup, which may have been made (or changed) anywhere: every
+        /// part becomes a plain file or folder name, so it can't lead out of that folder.
+        /// </summary>
         private static string SafeName(string fileName, string profileName) {
-            string name = NameOnly(fileName);
-            if (string.IsNullOrWhiteSpace(name)) name = (string.IsNullOrWhiteSpace(profileName) ? "profile" : profileName) + ReflowProfile.FileExtension;
-            foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
-            return IsProfileFile(name) ? name : name + ReflowProfile.FileExtension;
+            var parts = (fileName ?? "").Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries).Select(Plain).Where(p => p.Length > 0).ToList();
+            if (parts.Count == 0) parts.Add(Plain(string.IsNullOrWhiteSpace(profileName) ? "profile" : profileName) + ReflowProfile.FileExtension);
+            string name = parts[parts.Count - 1];
+            if (!IsProfileFile(name) && !name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)) parts[parts.Count - 1] = name + ReflowProfile.FileExtension;
+            return Path.Combine([.. parts]);
+
+            static string Plain(string part) {
+                foreach (char c in Path.GetInvalidFileNameChars()) part = part.Replace(c, '_');
+                return part.Trim().TrimEnd('.').TrimStart('.');
+            }
         }
 
         private static bool SameProfile(string path, ReflowProfile p) {

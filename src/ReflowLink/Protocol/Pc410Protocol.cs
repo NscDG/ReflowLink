@@ -172,22 +172,21 @@ namespace ReflowLink.Protocol {
 
         public static string Describe(byte[] data, int offset, int count) {
             var sb = new StringBuilder();
+            bool checksum = false;
             for (int i = offset; i < offset + count; i++) {
                 byte b = data[i];
-                switch (b) {
-                    case STX: sb.Append("<STX>"); break;
-                    case ETX: sb.Append("<ETX>"); break;
-                    case EOT: sb.Append("<EOT>"); break;
-                    case ENQ: sb.Append("<ENQ>"); break;
-                    case ACK: sb.Append("<ACK>"); break;
-                    case NAK: sb.Append("<NAK>"); break;
-                    default:
-                        // The byte right after ETX is the checksum: always show it as hex.
-                        if (i > offset && data[i - 1] == ETX) sb.Append('[').Append(b.ToString("X2")).Append(']');
-                        else if (b is >= 0x20 and < 0x7F) sb.Append((char)b);
-                        else sb.Append('[').Append(b.ToString("X2")).Append(']');
-                        break;
-                }
+                // The byte right after ETX is the checksum: always shown as hex, also when it happens to be a control code.
+                sb.Append(checksum ? $"[{b:X2}]" : b switch {
+                    STX => "<STX>",
+                    ETX => "<ETX>",
+                    EOT => "<EOT>",
+                    ENQ => "<ENQ>",
+                    ACK => "<ACK>",
+                    NAK => "<NAK>",
+                    >= 0x20 and < 0x7F => ((char)b).ToString(),
+                    _ => $"[{b:X2}]",
+                });
+                checksum = b == ETX && !checksum;
             }
             return sb.ToString();
         }

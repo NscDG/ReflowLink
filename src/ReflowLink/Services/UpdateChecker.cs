@@ -59,7 +59,7 @@ namespace ReflowLink.Services {
                 using var response = (HttpWebResponse)request.GetResponse();
                 using var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8);
                 return reader.ReadToEnd();
-            } catch (WebException ex) when ((ex.Response as HttpWebResponse)?.StatusCode == HttpStatusCode.NotFound) {
+            } catch (WebException ex) when (ex.Response is HttpWebResponse { StatusCode: HttpStatusCode.NotFound }) {
                 return null;
             }
         }
@@ -101,8 +101,11 @@ namespace ReflowLink.Services {
             var sb = new StringBuilder();
             int shown = 0;
             foreach (var l in lines) {
-                if (shown == maxLines || sb.Length + l.Length > maxChars) {
-                    sb.Append("…");
+                int room = maxChars - sb.Length;
+                if (shown == maxLines || l.Length > room) {
+                    // A long line is cut at a word rather than left out: it can be the only one.
+                    int cut = shown < maxLines && room > 40 ? l.LastIndexOf(' ', room - 1) : -1;
+                    sb.Append(cut > 0 ? l.Substring(0, cut) + " …" : "…");
                     break;
                 }
                 sb.AppendLine(l);

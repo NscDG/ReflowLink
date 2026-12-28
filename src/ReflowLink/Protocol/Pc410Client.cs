@@ -26,7 +26,10 @@ namespace ReflowLink.Protocol {
         // Controllers sharing a serial port (different addresses) share one lock, so their requests don't interleave.
         private readonly object _sync = transport is SharedSerialTransport shared ? shared.BusLock : new object();
         private readonly byte[] _rx = new byte[256];
-        [ThreadStatic] private static bool _pollContext;
+        private volatile bool _closing;
+        [ThreadStatic] private static bool _pollContext, _stopContext;
+        // The buses that an operation on two controllers holds: a Stop for either one must cut it short.
+        [ThreadStatic] private static BusWaiters[] _held;
 
         public ITransport Transport { get; } = transport ?? throw new ArgumentNullException(nameof(transport));
         public int Address { get; set; } = address;
@@ -51,6 +54,53 @@ namespace ReflowLink.Protocol {
             Interlocked.Increment(ref _waiting.Count);
             return new Scope(() => Interlocked.Decrement(ref _waiting.Count));
         }
+
+        // ------------------------------------------------------------------ Stop goes first
+
+        /// <summary>
+        /// Announces a Stop (or switching the bed off) for this bus. From now until it's disposed, everything else that uses
+        /// the bus gives way at its next request, between two attempts of the same one too, instead of finishing first.
+        /// </summary>
+        public IDisposable AnnounceStop() {
+            Interlocked.Increment(ref _waiting.Stops);
+            var command = WaitingForBus();
+            return new Scope(() => {
+                Interlocked.Decrement(ref _waiting.Stops);
+                command.Dispose();
+            });
+        }
+
+        /// <summary>Requests made on this thread belong to a Stop: they aren't held back by it.</summary>
+        public static IDisposable StopContext() {
+            bool prev = _stopContext;
+            _stopContext = true;
+            return new Scope(() => _stopContext = prev);
+        }
+
+        /// <summary>This thread holds both controllers' buses: it gives way to a Stop for either one.</summary>
+        public static IDisposable Holding(Pc410Client a, Pc410Client b) {
+            var prev = _held;
+            _held = [a._waiting, b._waiting];
+            return new Scope(() => _held = prev);
+        }
+
+        /// <summary>
+        /// The connection is being closed: nothing more is asked, so whoever still uses it is done after the current request
+        /// (closing the port ends that one too, unless another controller shares it).
+        /// </summary>
+        public void Abandon() => _closing = true;
+
+        /// <summary>
+        /// Checked before each attempt. Throws an <see cref="OperationCanceledException"/>, which isn't a
+        /// <see cref="Pc410Exception"/>: nobody may take it for a missing parameter or a bad line.
+        /// </summary>
+        private void GiveWay() {
+            if (_closing) throw new OperationCanceledException("The connection was closed.");
+            if (_stopContext) return;
+            if (StopWaiting(_waiting) || (_held != null && Array.Exists(_held, StopWaiting))) throw new OperationCanceledException("Interrupted by Stop.");
+        }
+
+        private static bool StopWaiting(BusWaiters bus) => Volatile.Read(ref bus.Stops) > 0;
 
         public event Action<TrafficEntry> Traffic;
 
@@ -80,13 +130,20 @@ namespace ReflowLink.Protocol {
         private string Read(string mnemonic, int retries) {
             lock (_sync) {
                 Pc410Exception last = null;
+                var first = Stopwatch.StartNew();
                 for (int attempt = 0; attempt <= retries; attempt++) {
-                    try { return ReadOnce(mnemonic); } catch (Pc410NakException) {
+                    GiveWay();
+                    long sent = first.ElapsedMilliseconds;
+                    try {
+                        string data = ReadOnce(mnemonic);
+                        if (attempt > 0) Settle(sent);
+                        return data;
+                    } catch (Pc410NakException) {
                         Log(TrafficKind.Error, null, $"Read {mnemonic}: rejected by controller");
                         throw new Pc410NakException($"Controller rejected a read of '{mnemonic}' (parameter not supported?).");
                     } catch (Pc410Exception ex) {
                         last = ex;
-                        Log(TrafficKind.Error, null, $"Read {mnemonic}: {ex.Message}" + (attempt < retries ? " — retrying" : ""));
+                        Log(TrafficKind.Error, null, $"Read {mnemonic}: {ex.Message}" + (attempt < retries ? " Retrying." : ""));
                         if (attempt < retries) Thread.Sleep(40);
                     } catch (Exception ex) when (Pc410PortException.IsPortError(ex)) {
                         // The port itself failed: retrying won't help, and callers handle it like any controller error.
@@ -94,6 +151,7 @@ namespace ReflowLink.Protocol {
                         throw new Pc410PortException(ex);
                     }
                 }
+                if (retries > 0) Settle(100);
                 throw last;
             }
         }
@@ -101,21 +159,51 @@ namespace ReflowLink.Protocol {
         public void Write(string mnemonic, string data) {
             lock (_sync) {
                 Pc410Exception last = null;
+                bool unanswered = false;
+                var first = Stopwatch.StartNew();
                 for (int attempt = 0; attempt <= Retries; attempt++) {
-                    try { WriteOnce(mnemonic, data); return; } catch (Pc410NakException) {
-                        Log(TrafficKind.Error, null, $"Write {mnemonic}={data}: rejected (NAK)");
-                        throw new Pc410NakException($"Controller rejected {mnemonic} = {data}.");
+                    GiveWay();
+                    long sent = first.ElapsedMilliseconds;
+                    try {
+                        WriteOnce(mnemonic, data);
+                        if (unanswered) Settle(sent);
+                        return;
+                    } catch (Pc410NakException) {
+                        // A frame that was damaged on the way gets a NAK as well, so it's only taken for a refusal when every
+                        // attempt gets one. Giving up on the first could leave a heater running that was told to stop.
+                        last = new Pc410NakException($"Controller rejected {mnemonic} = {data}.");
+                        Log(TrafficKind.Error, null, $"Write {mnemonic}={data}: rejected (NAK)." + (attempt < Retries ? " Retrying." : ""));
                     } catch (Pc410Exception ex) {
                         last = ex;
-                        Log(TrafficKind.Error, null, $"Write {mnemonic}={data}: {ex.Message}" + (attempt < Retries ? " — retrying" : ""));
-                        if (attempt < Retries) Thread.Sleep(40);
+                        unanswered = true;
+                        Log(TrafficKind.Error, null, $"Write {mnemonic}={data}: {ex.Message}" + (attempt < Retries ? " Retrying." : ""));
                     } catch (Exception ex) when (Pc410PortException.IsPortError(ex)) {
                         Log(TrafficKind.Error, null, $"Write {mnemonic}={data}: serial port error: {ex.Message}");
                         throw new Pc410PortException(ex);
                     }
+                    if (attempt < Retries) Thread.Sleep(40);
                 }
+                if (unanswered) Settle(100);
                 throw last;
             }
+        }
+
+        /// <summary>
+        /// After a request that wasn't answered in time: waits for the line to go quiet, so that an answer that's only late
+        /// isn't taken for the one to the next command. (An ACK doesn't say what it's for, and no reply says which controller
+        /// it's from.) A Stop doesn't wait for this: it asks the controller afterwards whether it worked.
+        /// </summary>
+        /// <param name="ms">
+        /// How much later than now another answer can come: if the one just received was the first attempt's, the last
+        /// attempt's follows after the time between the two.
+        /// </param>
+        private void Settle(long ms) {
+            var quiet = Stopwatch.StartNew();
+            var all = Stopwatch.StartNew();
+            try {
+                while (quiet.ElapsedMilliseconds < ms + 50 && all.ElapsedMilliseconds < 5000 && !_closing && !StopWaiting(_waiting))
+                    if (Transport.ReadByte(20) >= 0) quiet.Restart();
+            } catch (Exception ex) when (Pc410PortException.IsPortError(ex)) { }
         }
 
         public double ReadNumber(string mnemonic) => ParseNumber(mnemonic, Read(mnemonic));
@@ -148,6 +236,21 @@ namespace ReflowLink.Protocol {
 
         public void WriteHexWord(string mnemonic, int value) =>
             Write(mnemonic, Pc410Protocol.FormatHexWord(value));
+
+        /// <summary>A single attempt that waits only briefly for the answer. False when it wasn't confirmed.</summary>
+        public bool TryWriteHexWord(string mnemonic, int value) {
+            string data = Pc410Protocol.FormatHexWord(value);
+            lock (_sync) {
+                GiveWay();
+                try {
+                    WriteOnce(mnemonic, data, Math.Min(ResponseTimeoutMs, 300));
+                    return true;
+                } catch (Exception ex) when (ex is Pc410Exception || Pc410PortException.IsPortError(ex)) {
+                    Log(TrafficKind.Error, null, $"Write {mnemonic}={data}: {ex.Message}");
+                    return false;
+                }
+            }
+        }
 
         // ------------------------------------------------------------------ transactions
 
@@ -186,7 +289,7 @@ namespace ReflowLink.Protocol {
             throw new Pc410TimeoutException($"No reply (address {Address:00}).");
         }
 
-        private void WriteOnce(string mnemonic, string data) {
+        private void WriteOnce(string mnemonic, string data, int? timeoutMs = null) {
             var frame = Pc410Protocol.BuildWriteFrame(Address, mnemonic, data);
             Transport.DiscardInput();
             Log(TrafficKind.Tx, frame, null);
@@ -194,7 +297,7 @@ namespace ReflowLink.Protocol {
 
             int count = 0;
             int echoToSkip = 0;
-            int timeout = ResponseTimeoutMs + (int)Math.Ceiling(frame.Length * TransmitMsPerByte);
+            int timeout = (timeoutMs ?? ResponseTimeoutMs) + (int)Math.Ceiling(frame.Length * TransmitMsPerByte);
             var sw = Stopwatch.StartNew();
             while (true) {
                 int remaining = timeout - (int)sw.ElapsedMilliseconds;
@@ -203,9 +306,9 @@ namespace ReflowLink.Protocol {
                 if (b < 0) break;
                 if (count < _rx.Length) _rx[count++] = (byte)b;
 
-                // Half-duplex RS485 adapters may echo our own frame back; skip it.
+                // Half-duplex RS485 adapters may echo our own frame back; skip it. (With nothing after it, there was no reply.)
                 if (count == 1 && b == Pc410Protocol.EOT) echoToSkip = frame.Length;
-                if (echoToSkip > 0) { echoToSkip--; continue; }
+                if (echoToSkip > 0) { echoToSkip--; if (echoToSkip == 0) count = 0; continue; }
 
                 if (b == Pc410Protocol.ACK) { Log(TrafficKind.Rx, Slice(_rx, count - 1, 1), null); return; }
                 if (b == Pc410Protocol.NAK) { Log(TrafficKind.Rx, Slice(_rx, count - 1, 1), null); throw new Pc410NakException("NAK"); }

@@ -19,7 +19,7 @@ namespace ReflowLink.Model {
 
         /// <summary>Reads a ReflowLink CSV recording (commas or this PC's list separator, with or without "# " lines).</summary>
         public static RecordedRun Load(string path) {
-            var lines = File.ReadAllLines(path);
+            var lines = ReadLines(path);
             int header = Array.FindIndex(lines, l => !l.StartsWith(CsvRecorder.MetadataPrefix, StringComparison.Ordinal) && l.Trim().Length > 0);
             if (header < 0) throw new InvalidDataException("The file has no column names.");
             string head = lines[header];
@@ -50,10 +50,20 @@ namespace ReflowLink.Model {
             return run;
         }
 
+        /// <summary>
+        /// All lines of the file, also while ReflowLink still records to it: a recording goes on for a while after the run,
+        /// just when it's most interesting to compare.
+        /// </summary>
+        private static string[] ReadLines(string path) {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd().Split(["\r\n", "\n"], StringSplitOptions.None);
+        }
+
         private static bool TryNumber(string s, char sep, out double v) {
             s = s.Trim();
-            // With ';' or tab as separator the decimal mark may be a comma.
-            if (sep != ',') s = s.Replace(',', '.');
+            // With ';' or tab as separator the decimal mark may be a comma, or whatever this PC uses.
+            if (sep != ',') s = s.Replace(CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator, ".").Replace(',', '.');
             return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v);
         }
     }

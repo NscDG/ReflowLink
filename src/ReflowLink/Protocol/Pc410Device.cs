@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -34,6 +35,8 @@ namespace ReflowLink.Protocol {
         public double? Alarm2;
         /// <summary>The poll stopped early to let a command (Stop, a write) use the bus: readings after PV are missing.</summary>
         public bool Partial;
+        /// <summary><see cref="State"/> wasn't read in this poll: it's the one from the poll before, for display only.</summary>
+        public bool OldState;
     }
 
     public struct OperationProgress(int done, int total, string text) {
@@ -57,9 +60,10 @@ namespace ReflowLink.Protocol {
     /// A profile that the controller cannot run as written: targets outside its setpoint limits,
     /// values it refused (NAK) or values it changed (clamped) while being written.
     /// </summary>
+    /// <param name="situation">What the controllers hold now, when that needs more than "cleared" or "not cleared".</param>
     public sealed class ProfileRejectedException(int slot, IReadOnlyList<string> issues, bool patternChanged, bool patternCleared,
-        bool interrupted = false)
-        : Pc410Exception(BuildMessage(slot, issues, patternChanged, patternCleared, interrupted)) {
+        bool interrupted = false, string situation = null)
+        : Pc410Exception(BuildMessage(slot, issues, patternChanged, patternCleared, interrupted, situation)) {
         public int Slot { get; } = slot;
         public IReadOnlyList<string> Issues { get; } = issues;
         /// <summary>True when part of the profile had already been written to the pattern.</summary>
@@ -69,10 +73,11 @@ namespace ReflowLink.Protocol {
         /// <summary>True when the write stopped because of a communication error rather than a rejected value.</summary>
         public bool Interrupted { get; } = interrupted;
 
-        private static string BuildMessage(int slot, IReadOnlyList<string> issues, bool changed, bool cleared, bool interrupted) {
+        private static string BuildMessage(int slot, IReadOnlyList<string> issues, bool changed, bool cleared, bool interrupted, string situation) {
             string list = string.Join("\n", issues.Select(i => "• " + i));
             if (!changed) return $"Pattern {slot} was not changed:\n\n{list}";
             string what = interrupted ? "Writing the profile was interrupted" : "The controller rejected part of the profile";
+            if (situation != null) return $"{what}:\n\n{list}\n\n{situation}";
             return cleared
                 ? $"{what}, so pattern {slot} was cleared to stop it running with partial settings:\n\n{list}"
                 : $"{what} and pattern {slot} could not be cleared. ReflowLink won't start it until a valid profile is written:\n\n{list}";
@@ -99,22 +104,52 @@ namespace ReflowLink.Protocol {
         /// <summary>An A2 value below this means OUT2 may be on (anything under 500 counts as not switched off).</summary>
         public const double BedOffThreshold = 500;
 
-        private bool _seSupported = true, _swSupported = true;
         // null = not tried yet, false = the controller doesn't report it, true = it answered before.
         private bool? _hsSupported, _lsSupported, _xsSupported;
-        private int _seMisses, _swMisses;
-        private bool _p2Supported = true, _a2Supported = true;
-        private int _p2Misses, _a2Misses;
-        private const int UnsupportedAfter = 3;
+        // IN2 and A2 matter for the bed: one refusal doesn't give up on them.
+        private readonly OptionalReading _step = new(), _status = new(), _in2 = new() { MayBeMissing = false }, _a2 = new() { MayBeMissing = false };
         private int _cycle;
+        private int? _lastSegment;
+
+        /// <summary>
+        /// When to ask for a reading the poll can do without. Every miss costs a timeout, so after a few in a row it isn't
+        /// asked for in every poll any more: only every 10 s if it never answered (this controller doesn't have it), or every
+        /// 2 s if it did. The bed control and the waits bridge gaps of up to 5 s, so a short disturbance on the cable mustn't
+        /// be stretched past that.
+        /// </summary>
+        private sealed class OptionalReading {
+            private readonly Stopwatch _since = new();
+            private int _misses;
+            private bool _answered;
+
+            /// <summary>Whether a refusal (NAK) means that the controller doesn't have it, or is just another miss.</summary>
+            public bool MayBeMissing { get; set; } = true;
+
+            public bool Due => _misses < 3 || _since.Elapsed.TotalSeconds >= (_answered ? 2 : 10);
+
+            public void Answered() {
+                _answered = true;
+                _misses = 0;
+            }
+
+            public void Missed(Pc410Exception why) {
+                _misses = why is Pc410NakException && MayBeMissing ? 3 : _misses + 1;
+                _since.Restart();
+            }
+        }
 
         public Pc410Client Client { get; } = client;
 
         /// <summary>Raised (on the calling thread) whenever the setpoint limits have been read from the controller.</summary>
         public event Action<SetpointLimits> LimitsRead;
 
-        /// <summary>Units the controller uses for ramp (r1..r8) and dwell (t1..t8) values.</summary>
-        public ControllerUnits Units { get; set; } = ControllerUnits.SecondsBased;
+        private volatile ControllerUnits _units = ControllerUnits.SecondsBased;
+
+        /// <summary>
+        /// Units the controller uses for ramp (r1..r8) and dwell (t1..t8) values. Can be changed while an operation runs:
+        /// each one takes them once, at its start.
+        /// </summary>
+        public ControllerUnits Units { get => _units; set => _units = value; }
 
         public static ProgramState DecodeOs(int word) {
             if (word == 0) return ProgramState.Idle;
@@ -142,9 +177,11 @@ namespace ReflowLink.Protocol {
         /// way is bridged by the next poll (the bed control and the Dashboard keep the last good values for a few seconds).
         /// </remarks>
         public Telemetry ReadTelemetry(bool includePattern = false, bool in2 = false, bool alarm2 = false) {
+            // The time is taken after the reading: it may have had to wait for a command to finish first.
+            double pv = Client.ReadNumber(Pv);
             var t = new Telemetry {
                 Time = DateTime.Now,
-                Pv = Client.ReadNumber(Pv),
+                Pv = pv,
                 State = ProgramState.Unknown,
             };
             try {
@@ -154,38 +191,41 @@ namespace ReflowLink.Protocol {
                 // The program state comes early: the bed control and Wait for Bed rely on it.
                 try { t.Os = Client.ReadOptionalHexWord(Os); t.State = DecodeOs(t.Os.Value); } catch (Pc410Exception) { t.State = ProgramState.Unknown; }
                 if (Yield()) return Partial(t);
-                // A controller that doesn't answer them would cost a timeout every poll: after repeated misses they're only
-                // tried every 20th poll (a single PC410's bed is kept off meanwhile, since its temperature is unknown).
-                if (in2 && (_p2Supported || _cycle % 20 == 0)) t.Pv2 = TryOptional(BedInput, ref _p2Supported, ref _p2Misses);
+                // (While the bed isn't read, a single PC410 keeps it off: its temperature is unknown.)
+                if (in2) t.Pv2 = TryOptional(BedInput, _in2);
                 if (Yield()) return Partial(t);
-                if (alarm2 && _cycle % 2 == 0 && (_a2Supported || _cycle % 20 == 0)) t.Alarm2 = TryOptional(BedAlarm, ref _a2Supported, ref _a2Misses);
+                if (alarm2 && _cycle % 2 == 0) t.Alarm2 = TryOptional(BedAlarm, _a2);
                 if (Yield()) return Partial(t);
                 t.Op = TryNumber(Op);
                 if (Yield()) return Partial(t);
-
-                // Optional parameters: give up on them only after repeated failures in cycles where PV itself answered (so
-                // a cable glitch does not disable them). The step (SE) matters for Wait for Bed and the single PC410 bed, so
-                // it's still tried every 20th poll and comes back as soon as it answers again.
-                if (_seSupported || _cycle % 20 == 0) {
-                    try {
-                        t.Segment = DecodeSegment(Client.ReadOptionalNumber(Se), t.State);
-                        _seSupported = true;
-                        _seMisses = 0;
-                    } catch (Pc410NakException) {
-                        _seSupported = false;
-                    } catch (Pc410Exception) {
-                        if (++_seMisses >= UnsupportedAfter) _seSupported = false;
+                if (TryOptional(Se, _step) is double se) {
+                    t.Segment = DecodeSegment(se, t.State);
+                    if (t.Segment == 1 && _lastSegment > 1) {
+                        // At the end of the program SE goes back to 0, which is also step 1 of one that runs. OS was read
+                        // before it: ask again, instead of reporting step 1 for a moment.
+                        t.Segment = null;
+                        if (Yield()) return Partial(t);
+                        try { t.Os = Client.ReadOptionalHexWord(Os); t.State = DecodeOs(t.Os.Value); } catch (Pc410Exception) { t.State = ProgramState.Unknown; }
+                        t.Segment = DecodeSegment(se, t.State);
                     }
+                    _lastSegment = t.Segment;
                 }
                 if (Yield()) return Partial(t);
-                if (_swSupported && (_cycle % 5 == 0)) {
-                    try { t.StatusWord = Client.ReadOptionalHexWord(Sw); _swMisses = 0; } catch (Pc410NakException) { _swSupported = false; } catch (Pc410Exception) { if (++_swMisses >= UnsupportedAfter) _swSupported = false; }
+                if (_cycle % 5 == 0 && _status.Due) {
+                    try {
+                        t.StatusWord = Client.ReadOptionalHexWord(Sw);
+                        _status.Answered();
+                    } catch (Pc410Exception ex) {
+                        _status.Missed(ex);
+                    }
                 }
                 if (includePattern) {
                     if (Yield()) return Partial(t);
                     try { t.Pattern = (int)Math.Round(Client.ReadOptionalNumber(Pattern)); } catch (Pc410Exception) { }
                 }
                 return t;
+            } catch (OperationCanceledException) {
+                return Partial(t); // a Stop cut it short
             } finally {
                 _cycle++;
             }
@@ -215,25 +255,20 @@ namespace ReflowLink.Protocol {
             try { return Client.ReadOptionalNumber(m); } catch (Pc410Exception) { return null; }
         }
 
-        // Unlike SE and SW, one refusal doesn't give up on P2 / A2: they matter for the bed, so it takes repeated misses.
-        private double? TryOptional(string m, ref bool supported, ref int misses) {
+        private double? TryOptional(string m, OptionalReading reading) {
+            if (!reading.Due) return null;
             try {
                 double v = Client.ReadOptionalNumber(m);
-                supported = true;
-                misses = 0;
+                reading.Answered();
                 return v;
-            } catch (Pc410Exception) {
-                if (++misses >= UnsupportedAfter) supported = false;
+            } catch (Pc410Exception ex) {
+                reading.Missed(ex);
+                return null;
             }
-            return null;
         }
 
         public ProgramState ReadState() {
             return DecodeOs(Client.ReadHexWord(Os));
-        }
-
-        private ProgramState ReadStateOrUnknown() {
-            try { return ReadState(); } catch (Pc410Exception) { return ProgramState.Unknown; }
         }
 
         /// <summary>
@@ -257,8 +292,9 @@ namespace ReflowLink.Protocol {
         /// different one. Returns the value the controller holds. Applies to every pattern.
         /// </summary>
         public double WriteHoldback(double value) {
-            if (value is < ReflowProfile.HoldbackMin or > ReflowProfile.HoldbackMax)
+            if (value is not (>= ReflowProfile.HoldbackMin and <= ReflowProfile.HoldbackMax))
                 throw new ArgumentOutOfRangeException(nameof(value), ReflowProfile.HoldbackRangeMessage);
+            value = Math.Round(value, 1, MidpointRounding.AwayFromZero); // as it's sent, so that it's compared with the same value
             lock (Client.SyncRoot) {
                 try {
                     Client.WriteNumber(Holdback, value, 1);
@@ -278,8 +314,9 @@ namespace ReflowLink.Protocol {
         private readonly HashSet<string> _unsupported = [];
 
         /// <summary>
-        /// Reads every Control Tuning setting. Settings the controller doesn't report are left null. Each parameter is
-        /// read on its own, so a Stop command or the telemetry poll can get in between.
+        /// Reads every Control Tuning setting. Settings the controller doesn't report are left null. Inside
+        /// <c>DeviceService.RunAsync</c> the bus stays with this until it's done or cancelled (checked before each setting); to
+        /// let a Stop or the telemetry poll in between, read them one by one (<see cref="ReadSetting"/>).
         /// </summary>
         public TuningSnapshot ReadTuning(IProgress<OperationProgress> progress, CancellationToken ct) {
             var snap = new TuningSnapshot { FromController = true, ReadAt = DateTime.Now };
@@ -287,8 +324,9 @@ namespace ReflowLink.Protocol {
             foreach (var p in TuningCatalog.All) {
                 ct.ThrowIfCancellationRequested();
                 progress?.Report(new OperationProgress(done++, total, $"Reading {p.Name}…"));
-                snap.Values[p.Mnemonic] = TryReadSetting(p.Mnemonic);
+                snap.Values[p.Mnemonic] = ReadSetting(p);
             }
+            ct.ThrowIfCancellationRequested();
             progress?.Report(new OperationProgress(done, total, "Reading auto-tune…"));
             try { snap.AutoTune = ReadAutoTune(); } catch (Pc410Exception) { snap.AutoTune = null; }
             if (snap.Values.Values.All(v => v == null) && snap.AutoTune == null)
@@ -297,20 +335,30 @@ namespace ReflowLink.Protocol {
         }
 
         /// <summary>
-        /// Reads one setting. A parameter that gets no answer while PV still answers is remembered as unsupported, so it
-        /// doesn't cost a timeout every time. Throws when the controller doesn't answer at all.
+        /// Reads one setting; null when this controller doesn't have it, which is remembered, so it doesn't cost a timeout
+        /// every time. Throws when the controller doesn't answer at all.
         /// </summary>
-        private double? TryReadSetting(string mnemonic) {
-            if (_unsupported.Contains(mnemonic)) return null;
-            try {
-                return Client.ReadNumber(mnemonic);
-            } catch (Pc410NakException) {
-                _unsupported.Add(mnemonic);
-                return null;
-            } catch (Pc410Exception) {
-                if (!LinkAlive()) throw;
-                _unsupported.Add(mnemonic);
-                return null;
+        public double? ReadSetting(TuningParameter p) {
+            if (_unsupported.Contains(p.Mnemonic)) return null;
+            double? value = ReadIfPresent(p.Mnemonic, Client.ReadOptionalNumber);
+            if (value == null) _unsupported.Add(p.Mnemonic);
+            return value;
+        }
+
+        /// <summary>
+        /// Reads a parameter that this controller may not have. Null when it doesn't: it refuses the read, or stays silent
+        /// twice while it answers for PV in between, so a reply lost on the way doesn't count as a missing parameter.
+        /// </summary>
+        private T? ReadIfPresent<T>(string mnemonic, Func<string, T> read) where T : struct {
+            for (int attempt = 1; ; attempt++) {
+                try {
+                    return read(mnemonic);
+                } catch (Pc410NakException) {
+                    return null;
+                } catch (Pc410Exception) {
+                    if (!LinkAlive()) throw;
+                    if (attempt == 2) return null;
+                }
             }
         }
 
@@ -349,16 +397,9 @@ namespace ReflowLink.Protocol {
         /// </summary>
         public bool? ReadAutoTune() {
             if (_xsSupported == false) return null;
-            try {
-                int word = Client.ReadHexWord(TuningCatalog.AutoTune);
-                _xsSupported = true;
-                return (word & 0x0001) != 0;
-            } catch (Pc410Exception) when (_xsSupported == null) {
-                // First attempt: no answer while PV answers means this controller has no auto-tune parameter.
-                if (!LinkAlive()) throw;
-                _xsSupported = false;
-                return null;
-            }
+            int? word = _xsSupported == true ? Client.ReadHexWord(TuningCatalog.AutoTune) : ReadIfPresent(TuningCatalog.AutoTune, Client.ReadOptionalHexWord);
+            _xsSupported = word.HasValue;
+            return word is int w ? (w & 0x0001) != 0 : null;
         }
 
         /// <summary>Starts or stops the controller's auto-tune (bit 0 of XS) and checks that it took effect.</summary>
@@ -400,6 +441,7 @@ namespace ReflowLink.Protocol {
         }
 
         public ReflowProfile DownloadProfile(int slot, IProgress<OperationProgress> progress, CancellationToken ct) {
+            var units = Units;
             lock (Client.SyncRoot) {
                 int total = 2 + Pc410Protocol.SegmentCount;
                 progress?.Report(new OperationProgress(0, total, $"Selecting pattern {slot}…"));
@@ -409,7 +451,13 @@ namespace ReflowLink.Protocol {
                 try { current = ReadPattern(); } catch (Pc410Exception) { }
                 if (current != slot) {
                     // Selecting another pattern changes the program, so only when the controller is known to be idle.
-                    var state = ReadStateOrUnknown();
+                    ProgramState state;
+                    try {
+                        state = ReadState();
+                    } catch (Pc410Exception) {
+                        if (!LinkAlive()) throw; // the connection is what's wrong
+                        state = ProgramState.Unknown;
+                    }
                     if (state is ProgramState.Running or ProgramState.Hold)
                         throw new Pc410Exception($"{(current >= 0 ? $"Pattern {current}" : "A program")} is running. Stop it before reading pattern {slot}: "
                             + "the PC410 can only read the selected pattern.");
@@ -435,7 +483,7 @@ namespace ReflowLink.Protocol {
                     if (!Pc410Protocol.TryParseNumber(rampRaw, out double ramp))
                         throw new Pc410FrameException($"Step {n}: invalid ramp value '{rampRaw}'.");
                     if (ramp <= 0 && target <= 0 && hold <= 0) { ended = true; continue; }
-                    p.Steps.Add(new ProfileStep(Math.Round(Units.RampFromNative(ramp), 4), target, Units.DwellFromNative(hold)));
+                    p.Steps.Add(new ProfileStep(Math.Round(units.RampFromNative(ramp), 4), target, units.DwellFromNative(hold)));
                 }
                 progress?.Report(new OperationProgress(total, total, "Done"));
                 return p;
@@ -443,9 +491,9 @@ namespace ReflowLink.Protocol {
         }
 
         /// <summary>
-        /// Reads the controller's setpoint limits (LS / HS). A parameter that doesn't answer the first time it is
-        /// asked for is treated as not supported. Once it has answered, a later failure is a communication error
-        /// and is thrown, so a glitch can never switch the limit checks off.
+        /// Reads the controller's setpoint limits (LS / HS). Null for one that this controller doesn't have (see
+        /// <see cref="ReadIfPresent{T}"/>). Once it has answered, a later failure is a communication error and is thrown, so a
+        /// glitch can never switch the limit checks off.
         /// </summary>
         public SetpointLimits ReadSetpointLimits() {
             lock (Client.SyncRoot) {
@@ -459,17 +507,10 @@ namespace ReflowLink.Protocol {
 
         private double? ReadLimit(string mnemonic, ref bool? supported) {
             if (supported == false) return null;
-            try {
-                double value = Client.ReadNumber(mnemonic);
-                supported = true;
-                return value;
-            } catch (Pc410Exception ex) when (supported == null) {
-                // Only a parameter the controller refuses, or doesn't answer while PV does, counts as not supported. A
-                // dead link is an error, so a glitch on the first read can't switch the limit check off for good.
-                if (ex is not Pc410NakException && !LinkAlive()) throw;
-                supported = false;
-                return null;
-            }
+            if (supported == true) return Client.ReadNumber(mnemonic);
+            double? value = ReadIfPresent(mnemonic, Client.ReadOptionalNumber);
+            supported = value.HasValue;
+            return value;
         }
 
         /// <summary>Lists the steps whose targets are outside the given limits.</summary>
@@ -513,6 +554,7 @@ namespace ReflowLink.Protocol {
             if (profile.Steps.Count is < 1 or > Pc410Protocol.SegmentCount)
                 throw new ArgumentException("Profile must have 1 to 8 steps.");
 
+            var units = Units;
             var result = new UploadResult();
             lock (Client.SyncRoot) {
                 int total = 3 + Pc410Protocol.SegmentCount * 2;
@@ -543,9 +585,9 @@ namespace ReflowLink.Protocol {
                     var m = SegmentMnemonics(n);
                     if (n <= profile.Steps.Count) {
                         var s = profile.Steps[n - 1];
-                        planned.Add([m[0], Pc410Protocol.FormatNumber(Units.RampToNative(s.RampRate), Units.RampDecimals)]);
+                        planned.Add([m[0], Pc410Protocol.FormatNumber(units.RampToNative(s.RampRate), units.RampDecimals)]);
                         planned.Add([m[1], Pc410Protocol.FormatNumber(s.Target, 1)]);
-                        planned.Add([m[2], Pc410Protocol.FormatNumber(Units.DwellToNative(s.HoldSeconds), Units.DwellDecimals)]);
+                        planned.Add([m[2], Pc410Protocol.FormatNumber(units.DwellToNative(s.HoldSeconds), units.DwellDecimals)]);
                     } else {
                         bool first = n == profile.Steps.Count + 1;
                         planned.Add([m[0], unusedMode == UnusedStepMode.EndMarker && first ? Pc410Protocol.EndValue : "0"]);
@@ -554,6 +596,8 @@ namespace ReflowLink.Protocol {
                     }
                 }
 
+                // Stop pressed before anything was written: the pattern is still what it was, so it isn't cleared either.
+                ct.ThrowIfCancellationRequested();
                 var rejected = new List<string>();
                 int step = 1;
                 try {
@@ -566,7 +610,7 @@ namespace ReflowLink.Protocol {
                                 Client.Write(item[0], item[1]);
                             } catch (Pc410NakException) {
                                 rejected.Add(step <= profile.Steps.Count
-                                    ? $"Step {step}: the controller rejected {ValueName(k)} {item[1]}{UnitSuffix(k)} ({item[0]})."
+                                    ? $"Step {step}: the controller rejected {ValueName(k)} {item[1]}{UnitSuffix(k, units)} ({item[0]})."
                                     : $"Step {step} is unused, and the controller refused {item[1]} for {item[0]}." +
                                       (Pc410Protocol.IsEnd(item[1]) ? " Set Unused steps to “Write zeros” in Settings." : ""));
                                 break;
@@ -597,8 +641,10 @@ namespace ReflowLink.Protocol {
                             back = Client.Read(item[0]).Trim();
                         } catch (Pc410Exception ex) {
                             throw Interrupted(slot, $"Communication failed while checking step {n}: {ex.Message}");
+                        } catch (OperationCanceledException) {
+                            throw Interrupted(slot, $"Checking was cancelled at step {n}.");
                         }
-                        if (ValuesMatch(item[1], back)) continue;
+                        if (ValuesMatch(item[1], back, k switch { 0 => units.RampDecimals, 1 => 1, _ => units.DwellDecimals })) continue;
                         if (isTarget)
                             rejected.Add($"Step {n}: target {item[1]} °C was changed to {back} °C by the controller (its setpoint limit is probably lower).");
                         else
@@ -624,10 +670,10 @@ namespace ReflowLink.Protocol {
             _ => "hold time",
         };
 
-        private string UnitSuffix(int k) => k switch {
-            0 => Units.Ramp == RampUnit.PerMinute ? " °C/min" : " °C/s",
+        private static string UnitSuffix(int k, ControllerUnits units) => k switch {
+            0 => units.Ramp == RampUnit.PerMinute ? " °C/min" : " °C/s",
             1 => " °C",
-            _ => Units.Dwell == DwellUnit.Minutes ? " min" : " s",
+            _ => units.Dwell == DwellUnit.Minutes ? " min" : " s",
         };
 
         /// <summary>
@@ -635,6 +681,8 @@ namespace ReflowLink.Protocol {
         /// ends the program at step 1 (END), or writes zeros to step 1 if END isn't accepted.
         /// </summary>
         private bool TryClearPattern() {
+            // Also when a Stop is what interrupted the write. Nothing runs while a pattern is written, so that can wait for it.
+            using var context = Pc410Client.StopContext();
             var m = SegmentMnemonics(1);
             try {
                 Client.Write(m[0], Pc410Protocol.EndValue);
@@ -650,28 +698,111 @@ namespace ReflowLink.Protocol {
             }
         }
 
-        public static bool ValuesMatch(string written, string readBack) {
+        /// <param name="decimals">Decimals the value was written with: a difference in the last one counts.</param>
+        public static bool ValuesMatch(string written, string readBack, int decimals = 1) {
             if (Pc410Protocol.IsEnd(written) || Pc410Protocol.IsEnd(readBack))
                 return Pc410Protocol.IsEnd(written) && Pc410Protocol.IsEnd(readBack);
             if (Pc410Protocol.TryParseNumber(written, out double a) && Pc410Protocol.TryParseNumber(readBack, out double b))
-                return Math.Abs(a - b) <= 0.051;
+                return Math.Abs(a - b) <= Math.Min(0.051, 0.51 * Math.Pow(10, -decimals));
             return string.Equals(written.Trim(), readBack.Trim(), StringComparison.OrdinalIgnoreCase);
         }
 
-        public void Start(int? slot) {
+        /// <summary>
+        /// Checks that a program can be started and selects its pattern. Nothing runs yet, so after an error here there's
+        /// nothing to stop.
+        /// </summary>
+        public void PrepareStart(int? slot) {
             lock (Client.SyncRoot) {
                 if (ReadAutoTune() == true)
                     throw new Pc410Exception("Auto-tune is running. Wait for it to finish, or stop it on the Control Tuning page, before starting a program.");
-                if (slot.HasValue) {
-                    int current = -1;
-                    try { current = ReadPattern(); } catch (Pc410Exception) { }
-                    if (current != slot.Value) SelectPattern(slot.Value);
-                }
-                Client.WriteHexWord(Os, OsRun);
+                // Run sent to a program on hold would carry on with it from where it was held.
+                var state = ReadState();
+                if (state != ProgramState.Idle)
+                    throw new Pc410Exception(state switch {
+                        ProgramState.Hold => "A program is on hold. Resume it, or stop it before starting another.",
+                        ProgramState.Running => "A program is already running. Stop it before starting another.",
+                        _ => "The controller didn't report whether a program is running, so nothing was started. Try again.",
+                    });
+                if (slot is not int pattern) return;
+                int current = -1;
+                try { current = ReadPattern(); } catch (Pc410Exception) { }
+                if (current != pattern) SelectPattern(pattern);
             }
         }
 
-        public void Stop() => Client.WriteHexWord(Os, OsStop);
+        /// <summary>Starts the selected pattern (see <see cref="PrepareStart"/>).</summary>
+        public void Run() => Client.WriteHexWord(Os, OsRun);
+
+        public void Start(int? slot) {
+            lock (Client.SyncRoot) {
+                PrepareStart(slot);
+                Run();
+            }
+        }
+
+        /// <summary>
+        /// Stops the program, ahead of everything else on the bus, and makes sure of it: the controller is asked whether it's
+        /// idle, and told again if it isn't. Throws when it can't be confirmed.
+        /// </summary>
+        public void Stop() {
+            using var announced = Client.AnnounceStop();
+            using var context = Pc410Client.StopContext();
+            lock (Client.SyncRoot) {
+                for (int attempt = 1; ; attempt++) {
+                    try {
+                        Client.WriteHexWord(Os, OsStop);
+                    } catch (Pc410Exception) {
+                        // Whatever became of the command, what counts is that nothing runs.
+                        if (StateAfterStop() == ProgramState.Idle) return;
+                        throw;
+                    }
+                    if (StateAfterStop() is ProgramState.Idle or null) return;
+                    Thread.Sleep(100); // it may need a moment
+                    if (StateAfterStop() is ProgramState.Idle or null) return;
+                    if (attempt == 3) throw new Pc410Exception("The controller took the Stop, but reports that its program is still running.");
+                }
+            }
+        }
+
+        /// <summary>The program state; null when the controller answers, but doesn't report it. Throws when it doesn't answer.</summary>
+        private ProgramState? StateAfterStop() {
+            try {
+                return ReadState();
+            } catch (Pc410Exception) {
+                if (!LinkAlive()) throw;
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Stops the program, and an auto-tune if one runs: that drives the heater too, and carries on when only the program is
+        /// stopped. Both are tried, whatever happens to the other.
+        /// </summary>
+        public void StopHeating() {
+            using var announced = Client.AnnounceStop();
+            using var context = Pc410Client.StopContext();
+            lock (Client.SyncRoot) {
+                Exception failed = null;
+                try { Stop(); } catch (Pc410Exception ex) { failed = ex; }
+                try {
+                    if (ReadAutoTune() == true) SetAutoTune(false);
+                } catch (Pc410Exception ex) {
+                    failed ??= ex;
+                }
+                if (failed != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failed).Throw();
+            }
+        }
+
+        /// <summary>
+        /// Sends Stop without making sure of it. When two controllers have to stop, each gets this first: they can share a
+        /// serial port, where one that doesn't answer would hold up the other's Stop for as long as its retries take.
+        /// </summary>
+        public void StopOnce() {
+            using var announced = Client.AnnounceStop();
+            using var context = Pc410Client.StopContext();
+            Client.TryWriteHexWord(Os, OsStop);
+        }
+
         public void Hold() => Client.WriteHexWord(Os, OsHold);
         public void Resume() => Client.WriteHexWord(Os, OsRun);
 

@@ -138,7 +138,7 @@ namespace ReflowLink.Protocol {
         public ControllerUnits Units { get; }
         /// <summary>Simulation speed multiplier (1 = real time).</summary>
         public double Speed { get; set; }
-        public string Name => "Simulator" + (Speed > 1 ? $" · {Speed:0}× speed" : "");
+        public string Name => "Simulator" + (Speed > 1 ? $", {Speed:0}× speed" : "");
         public bool IsOpen => _open;
 
         public void Open() { _open = true; lock (_lock) { _lastUpdate = _clock.Elapsed.TotalSeconds; } }

@@ -28,13 +28,12 @@ namespace ReflowLink.UI {
             ForeColor = Theme.Text;
             Font = Theme.Body;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(Theme.S(340), Theme.S(96));
-            var bar = new ModernProgressBar {
+            int pad = Theme.S(24), width = Math.Max(Theme.S(340), Theme.TextWidth(message, Theme.Heading) + pad * 2 + 2);
+            ClientSize = new Size(width, pad * 2 + Theme.Heading.Height + Theme.S(14 + 4));
+            Controls.Add(new ModernProgressBar {
                 Indeterminate = true,
-                Location = new Point(Theme.S(24), Theme.S(62)),
-                Size = new Size(Theme.S(340 - 48), Theme.S(6)),
-            };
-            Controls.Add(bar);
+                Bounds = new Rectangle(pad, pad + Theme.Heading.Height + Theme.S(14), width - pad * 2, Theme.S(4)),
+            });
         }
 
         /// <summary>
@@ -69,10 +68,9 @@ namespace ReflowLink.UI {
 
         protected override void OnPaint(PaintEventArgs e) {
             base.OnPaint(e);
-            var g = e.Graphics;
-            using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-            TextRenderer.DrawText(g, _message, Theme.Heading, new Rectangle(Theme.S(24), Theme.S(20), ClientSize.Width - Theme.S(48), Theme.Heading.Height + 4),
-                Theme.Text, Theme.LeftMiddle);
+            int pad = Theme.S(24);
+            using (var pen = new Pen(Theme.BorderStrong)) e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            TextRenderer.DrawText(e.Graphics, _message, Theme.Heading, new Rectangle(pad, pad, ClientSize.Width - pad * 2, Theme.Heading.Height), Theme.Text, Theme.LeftMiddle);
         }
     }
 }

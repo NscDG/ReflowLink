@@ -9,74 +9,79 @@ using ReflowLink.UI.Controls;
 namespace ReflowLink.UI {
     /// <summary>Edits a profile's notes (board, paste, nozzle, what worked…). They're saved with the profile file.</summary>
     [System.ComponentModel.DesignerCategory("Code")]
-    public sealed class NotesDialog : Form {
-        private readonly TextBox _text;
+    public sealed class NotesDialog : DialogBase {
+        private readonly NotesField _field;
 
-        private NotesDialog(string title, string notes) {
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = MinimizeBox = false;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.CenterParent;
-            BackColor = Theme.Surface;
-            ForeColor = Theme.Text;
-            Font = Theme.Body;
-            Text = title;
-            AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(Theme.S(520), Theme.S(380));
-
+        private NotesDialog(string profileName, string notes) : base("Notes for " + profileName) {
+            ClientSize = new Size(Theme.S(540), Theme.S(400));
+            int pad = Theme.S(20), width = ClientSize.Width - pad * 2;
             var hint = new ThemedLabel("Board, solder paste, nozzle, what worked and what didn't. Saved with the profile file (not in the controller).",
-                Theme.Small, Theme.TextDim) {
-                AutoSize = false,
-                Dock = DockStyle.Top,
-                Height = Theme.S(40),
-                Padding = new Padding(0, 0, 0, Theme.S(8)),
-            };
-            _text = new TextBox {
-                Multiline = true,
-                AcceptsReturn = true,
-                ScrollBars = ScrollBars.Vertical,
-                Dock = DockStyle.Fill,
-                BackColor = Theme.Input,
-                ForeColor = Theme.Text,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = Theme.Body,
-                Text = (notes ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n"),
-            };
-            var body = new Panel { Dock = DockStyle.Fill, Padding = Theme.Pad(20, 16, 20, 12), BackColor = Theme.Surface };
-            body.Controls.Add(_text);
-            body.Controls.Add(hint);
+                Theme.Small, Theme.TextDim) { AutoSize = false };
+            hint.SetBounds(pad, Theme.S(16), width, hint.HeightFor(width));
+            _field = new NotesField(notes ?? "");
+            int top = hint.Bottom + Theme.S(10);
+            _field.SetBounds(pad, top, width, ClientSize.Height - FooterHeight - Theme.S(16) - top);
+            Controls.Add(_field);
+            Controls.Add(hint);
 
-            var footer = new Panel { Dock = DockStyle.Bottom, Height = Theme.S(64), BackColor = Theme.Sidebar };
-            var flow = new FlowLayoutPanel {
-                Dock = DockStyle.Right,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                FlowDirection = FlowDirection.RightToLeft,
-                WrapContents = false,
-                Padding = new Padding(0, Theme.S(15), Theme.S(16), 0),
-                BackColor = Theme.Sidebar,
-            };
-            var ok = new ModernButton("OK", Glyph.None, ButtonKind.Primary) { AutoWidth = false, Width = Theme.S(90), Margin = new Padding(Theme.S(8), 0, 0, 0) };
-            ok.Click += (s, e) => { DialogResult = DialogResult.OK; Close(); };
-            var cancel = new ModernButton("Cancel") { AutoWidth = false, Width = Theme.S(90), Margin = new Padding(Theme.S(8), 0, 0, 0) };
-            cancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
-            flow.Controls.Add(ok);
-            flow.Controls.Add(cancel);
-            footer.Controls.Add(flow);
-            Controls.Add(body);
-            Controls.Add(footer);
-            CancelButton = cancel;
-        }
-
-        protected override void OnHandleCreated(EventArgs e) {
-            base.OnHandleCreated(e);
-            Theme.ApplyDarkTitleBar(this);
+            // Enter starts a new line in the text, so no button takes it; Tab goes on to OK and Cancel.
+            AddButton("OK", ButtonKind.Primary, () => { DialogResult = DialogResult.OK; Close(); });
+            CancelButton = AddButton("Cancel", ButtonKind.Secondary, () => { DialogResult = DialogResult.Cancel; Close(); });
+            ActiveControl = _field;
         }
 
         /// <summary>Shows the editor; returns the new notes, or null when cancelled.</summary>
         public static string Edit(IWin32Window owner, string profileName, string notes) {
-            using var d = new NotesDialog($"Notes · {profileName}", notes);
-            return d.ShowDialog(owner) == DialogResult.OK ? d._text.Text.Replace("\r\n", "\n").TrimEnd() : null;
+            using var d = new NotesDialog(profileName, notes);
+            return d.ShowDialog(owner) == DialogResult.OK ? d._field.Notes : null;
+        }
+
+        /// <summary>A text field of several lines that looks like the other fields.</summary>
+        [System.ComponentModel.DesignerCategory("Code")]
+        private sealed class NotesField : ThemedControl {
+            private readonly TextBox _box;
+
+            public NotesField(string notes) {
+                _box = new TextBox {
+                    Multiline = true,
+                    AcceptsReturn = true,
+                    ScrollBars = ScrollBars.Vertical,
+                    BorderStyle = BorderStyle.None,
+                    BackColor = Theme.Input,
+                    ForeColor = Theme.Text,
+                    Font = Theme.Body,
+                    // The text box needs Windows' line ends; the profile keeps plain ones.
+                    Text = notes.Replace("\r\n", "\n").Replace("\n", "\r\n"),
+                };
+                _box.Select(_box.TextLength, 0);
+                _box.GotFocus += (s, e) => Invalidate();
+                _box.LostFocus += (s, e) => Invalidate();
+                Theme.ApplyDarkScrollbars(_box);
+                Controls.Add(_box);
+            }
+
+            public string Notes => _box.Text.Replace("\r\n", "\n").TrimEnd();
+
+            protected override void OnResize(EventArgs e) {
+                base.OnResize(e);
+                _box?.SetBounds(Theme.S(10), Theme.S(8), Width - Theme.S(12), Height - Theme.S(16));
+            }
+
+            /// <summary>The frame passes the focus on to the text in it.</summary>
+            protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); _box.Focus(); }
+
+            protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); _box.Focus(); }
+
+            protected override void OnPaint(PaintEventArgs e) {
+                var g = e.Graphics;
+                Theme.HighQuality(g);
+                bool focused = _box.Focused;
+                using var p = Theme.Rounded(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Theme.Radius);
+                using var b = new SolidBrush(Theme.Input);
+                using var pen = new Pen(focused ? Theme.Accent : Theme.Blend(Theme.Border, Theme.BorderStrong, 0.4f), focused ? Theme.Sf(1.4f) : 1f);
+                g.FillPath(b, p);
+                g.DrawPath(pen, p);
+            }
         }
     }
 }

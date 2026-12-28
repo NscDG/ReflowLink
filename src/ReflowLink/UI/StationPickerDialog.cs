@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
 using ReflowLink.Model;
 using ReflowLink.UI.Controls;
@@ -11,143 +12,182 @@ using ReflowLink.UI.Controls;
 namespace ReflowLink.UI {
     /// <summary>First-run dialog: choose the station the PC410 is installed in.</summary>
     [System.ComponentModel.DesignerCategory("Code")]
-    public sealed class StationPickerDialog : Form {
-        private readonly List<StationOption> _options = [];
-        private int _selected;
+    public sealed class StationPickerDialog : DialogBase {
+        private readonly ChoiceList _stations;
 
-        private StationPickerDialog(string selectedId) {
-            Text = "ReflowLink";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = MinimizeBox = false;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.CenterParent;
-            BackColor = Theme.Surface;
-            ForeColor = Theme.Text;
-            Font = Theme.Body;
-            AutoScaleMode = AutoScaleMode.None;
-            KeyPreview = true;
+        private StationPickerDialog(string selectedId) : base("ReflowLink") {
+            _stations = new ChoiceList([.. StationCatalog.All.Select(s => (s.Name, s.Controls))]) { SelectedIndex = StationCatalog.IndexOf(selectedId) };
+            _stations.Confirmed += (s, e) => Accept();
 
-            int pad = Theme.S(24);
-            int width = Theme.S(560);
-            int top = pad + Theme.Heading.Height + Theme.S(8) + Theme.Body.Height * 2 + Theme.S(20);
-            int optionHeight = Theme.S(70);
-            _selected = StationCatalog.IndexOf(selectedId);
+            var content = new Stack(8) { Padding = Theme.Pad(24, 22, 24, 22) };
+            content.Add(new ThemedLabel("Which station do you have?", Theme.Heading));
+            content.Add(new ThemedLabel("ReflowLink matches the controller's units and temperature limit to your station. You can change this later in Settings.",
+                Theme.Body, Theme.TextDim));
+            content.Add(_stations, 8);
+            int width = Theme.S(540), height = content.HeightFor(width);
+            content.Bounds = new Rectangle(0, 0, width, height);
+            Controls.Add(content);
+            ClientSize = new Size(width, height + FooterHeight);
 
-            for (int i = 0; i < StationCatalog.All.Length; i++) {
-                int index = i;
-                var station = StationCatalog.All[i];
-                var option = new StationOption(station.Name, station.Controls) {
-                    Bounds = new Rectangle(pad, top + i * (optionHeight + Theme.S(8)), width - pad * 2, optionHeight),
-                    Selected = i == _selected,
-                };
-                option.Click += (s, e) => Select(index);
-                option.DoubleClick += (s, e) => { Select(index); Close(); };
-                _options.Add(option);
-                Controls.Add(option);
-            }
-
-            int footerTop = top + StationCatalog.All.Length * (optionHeight + Theme.S(8)) + Theme.S(8);
-            var footer = new Panel { Dock = DockStyle.Bottom, Height = Theme.S(64), BackColor = Theme.Sidebar };
-            var ok = new ModernButton("Continue", Glyph.None, ButtonKind.Primary) { AutoWidth = false, Width = Theme.S(120) };
-            ok.Location = new Point(width - pad - ok.Width, Theme.S(15));
-            ok.Click += (s, e) => Close();
-            footer.Controls.Add(ok);
-            Controls.Add(footer);
-            AcceptButton = ok;
-            ClientSize = new Size(width, footerTop + footer.Height);
-
-            KeyDown += OnKeyDown;
+            AcceptButton = AddButton("Continue", ButtonKind.Primary, Accept);
+            ActiveControl = _stations;
         }
 
-        private void OnKeyDown(object sender, KeyEventArgs e) {
-            switch (e.KeyCode) {
-                case Keys.Down:
-                    Select(Math.Min(_options.Count - 1, _selected + 1));
-                    e.Handled = true;
-                    break;
-                case Keys.Up:
-                    Select(Math.Max(0, _selected - 1));
-                    e.Handled = true;
-                    break;
+        private void Accept() {
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        /// <summary>
+        /// Up and Down choose a station wherever the focus is. (Windows would use them to move the focus between the controls.)
+        /// Escape closes the window without choosing one.
+        /// </summary>
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
+            switch (keyData) {
+                case Keys.Up or Keys.Down:
+                    _stations.Step(keyData == Keys.Down ? 1 : -1);
+                    return true;
                 case Keys.Escape:
                     Close();
-                    break;
+                    return true;
+                default:
+                    return base.ProcessCmdKey(ref msg, keyData);
             }
         }
 
-        private void Select(int index) {
-            _selected = index;
-            for (int i = 0; i < _options.Count; i++) _options[i].Selected = i == index;
-        }
-
-        protected override void OnHandleCreated(EventArgs e) {
-            base.OnHandleCreated(e);
-            Theme.ApplyDarkTitleBar(this);
-        }
-
-        protected override void OnPaint(PaintEventArgs e) {
-            base.OnPaint(e);
-            int pad = Theme.S(24);
-            int width = ClientSize.Width - pad * 2;
-            TextRenderer.DrawText(e.Graphics, "Which station do you have?", Theme.Heading,
-                new Rectangle(pad, pad, width, Theme.Heading.Height + 4), Theme.Text, Theme.LeftMiddle);
-            TextRenderer.DrawText(e.Graphics,
-                "ReflowLink matches the controller's units and temperature limit to your station. You can change this later in Settings.",
-                Theme.Body, new Rectangle(pad, pad + Theme.Heading.Height + Theme.S(8), width, Theme.Body.Height * 2 + Theme.S(4)),
-                Theme.TextDim, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
-        }
-
-        /// <summary>Shows the picker and returns the chosen station id.</summary>
+        /// <summary>
+        /// Shows the picker and returns the chosen station id; null when it was closed without choosing. The units come with
+        /// the station, so a station nobody chose mustn't be taken as one that was.
+        /// </summary>
         public static string Pick(IWin32Window owner, string selectedId) {
             using var d = new StationPickerDialog(selectedId);
             if (owner == null) d.StartPosition = FormStartPosition.CenterScreen;
-            d.ShowDialog(owner);
-            return StationCatalog.All[d._selected].Id;
+            return d.ShowDialog(owner) == DialogResult.OK ? StationCatalog.All[d._stations.SelectedIndex].Id : null;
+        }
+    }
+
+    /// <summary>Choices below each other, each with a line that explains it, where one is selected.</summary>
+    [System.ComponentModel.DesignerCategory("Code")]
+    internal sealed class ChoiceList : ClickableControl, IHeightForWidth {
+        private readonly (string Title, string Detail)[] _items;
+        // The item with the keyboard outline: the selected one, unless the arrow keys don't select.
+        private int _selected, _cursor, _hoverItem = -1;
+
+        public ChoiceList(params (string Title, string Detail)[] items) {
+            _items = items;
+            SetStyle(ControlStyles.StandardDoubleClick, true);
         }
 
-        /// <summary>Selectable card with a radio mark, a title and a description.</summary>
-        [System.ComponentModel.DesignerCategory("Code")]
-        private sealed class StationOption : ThemedControl {
-            private readonly string _detail;
-            private bool _selected, _hover;
+        public event EventHandler SelectedIndexChanged;
 
-            public StationOption(string title, string detail) {
-                Text = title;
-                _detail = detail;
-                Cursor = Cursors.Hand;
+        /// <summary>An item was double-clicked.</summary>
+        public event EventHandler Confirmed;
+
+        /// <summary>
+        /// Up and Down select. Off for a choice that takes effect at once: they then only move the outline, and Space or Enter
+        /// selects it, so that the choices in between aren't applied on the way.
+        /// </summary>
+        public bool SelectWithArrows { get; set; } = true;
+
+        public int SelectedIndex {
+            get => _selected;
+            set {
+                _cursor = Math.Max(0, Math.Min(_items.Length - 1, value));
+                Invalidate();
+                if (_cursor == _selected) return;
+                _selected = _cursor;
+                SelectedIndexChanged?.Invoke(this, EventArgs.Empty);
             }
+        }
 
-            public bool Selected { get => _selected; set { _selected = value; Invalidate(); } }
+        /// <summary>Goes up (-1) or down (1) one item.</summary>
+        public void Step(int by) {
+            int next = Math.Max(0, Math.Min(_items.Length - 1, _cursor + by));
+            if (SelectWithArrows) SelectedIndex = next;
+            else _cursor = next;
+            Invalidate();
+        }
 
-            protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
-            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
+        private static int TextLeft => Theme.S(42);
+        private static int Pad => Theme.S(10);
 
-            protected override void OnPaint(PaintEventArgs e) {
-                var g = e.Graphics;
-                Theme.HighQuality(g);
-                var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-                using (var path = Theme.Rounded(r, Theme.Sf(8))) {
-                    using var fill = new SolidBrush(_selected ? Theme.SurfaceRaised : _hover ? Theme.Input : Theme.Surface);
-                    using var border = new Pen(_selected ? Theme.Accent : Theme.Border, _selected ? Theme.Sf(1.5f) : 1f);
-                    g.FillPath(fill, path);
-                    g.DrawPath(border, path);
-                }
+        private List<Rectangle> Rows(int width) {
+            var rows = new List<Rectangle>();
+            int y = 0;
+            foreach (var (_, detail) in _items) {
+                int h = Pad * 2 + Theme.BodyBold.Height + Theme.S(1) + Theme.TextHeight(detail, Theme.Small, width - TextLeft - Theme.S(12));
+                rows.Add(new Rectangle(0, y, width, h));
+                y += h + Theme.S(4);
+            }
+            return rows;
+        }
 
-                float d = Theme.Sf(16);
-                float cx = Theme.Sf(16), cy = (Height - d) / 2f;
-                using var ring = new Pen(_selected ? Theme.Accent : Theme.BorderStrong, Theme.Sf(1.5f));
-                g.DrawEllipse(ring, cx, cy, d, d);
-                if (_selected) {
-                    using var dot = new SolidBrush(Theme.Accent);
-                    float inner = d * 0.5f;
-                    g.FillEllipse(dot, cx + (d - inner) / 2, cy + (d - inner) / 2, inner, inner);
-                }
+        public int HeightFor(int width) => Rows(width).Last().Bottom;
 
-                int x = Theme.S(46);
-                int w = Width - x - Theme.S(14);
-                TextRenderer.DrawText(g, Text, Theme.BodyBold, new Rectangle(x, Theme.S(10), w, Theme.BodyBold.Height + 2), Theme.Text, Theme.LeftMiddle);
-                TextRenderer.DrawText(g, _detail, Theme.Small, new Rectangle(x, Theme.S(12) + Theme.BodyBold.Height, w, Height - Theme.S(14) - Theme.BodyBold.Height),
-                    Theme.TextDim, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        private int ItemAt(Point p) => Rows(Width).FindIndex(r => r.Contains(p));
+
+        protected override void OnMouseMove(MouseEventArgs e) {
+            base.OnMouseMove(e);
+            int i = ItemAt(e.Location);
+            Cursor = i >= 0 ? Cursors.Hand : Cursors.Default;
+            if (i == _hoverItem) return;
+            _hoverItem = i;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { _hoverItem = -1; base.OnMouseLeave(e); }
+
+        /// <summary>A click on an item, or the space bar for the one with the outline.</summary>
+        protected override void OnClick(EventArgs e) {
+            base.OnClick(e);
+            if (e is not MouseEventArgs m) SelectedIndex = _cursor;
+            else if (m.Button == MouseButtons.Left && ItemAt(m.Location) is >= 0 and var i) SelectedIndex = i;
+        }
+
+        protected override void OnDoubleClick(EventArgs e) {
+            base.OnDoubleClick(e);
+            if (e is not MouseEventArgs { Button: MouseButtons.Left } m || ItemAt(m.Location) is not (>= 0 and var i)) return;
+            SelectedIndex = i;
+            Confirmed?.Invoke(this, EventArgs.Empty);
+        }
+
+        protected override bool IsInputKey(Keys keyData) => keyData is Keys.Up or Keys.Down || base.IsInputKey(keyData);
+
+        protected override void OnKeyDown(KeyEventArgs e) {
+            base.OnKeyDown(e);
+            if (e.KeyCode is Keys.Up or Keys.Down) Step(e.KeyCode == Keys.Down ? 1 : -1);
+            else if (e.KeyCode == Keys.Enter && !SelectWithArrows) SelectedIndex = _cursor;
+            else return;
+            e.Handled = true;
+        }
+
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); _cursor = _selected; }
+
+        protected override void OnPaint(PaintEventArgs e) {
+            var g = e.Graphics;
+            Theme.HighQuality(g);
+            var rows = Rows(Width);
+            for (int i = 0; i < _items.Length; i++) {
+                var (title, detail) = _items[i];
+                bool selected = i == _selected;
+                var r = new RectangleF(rows[i].X + 0.5f, rows[i].Y + 0.5f, rows[i].Width - 1.5f, rows[i].Height - 1.5f);
+                if (selected || (i == _hoverItem && Enabled))
+                    using (var p = Theme.Rounded(r, Theme.Radius))
+                    using (var b = new SolidBrush(selected ? Theme.SurfaceRaised : Theme.Blend(ParentBack, Theme.SurfaceRaised, 0.5f)))
+                        g.FillPath(b, p);
+
+                var mark = !Enabled ? Theme.TextDisabled : selected ? Theme.Accent : Theme.BorderStrong;
+                float d = Theme.Sf(15), x = Theme.Sf(13), y = rows[i].Y + Pad + (Theme.BodyBold.Height - d) / 2f;
+                using (var pen = new Pen(mark, Theme.Sf(1.5f))) g.DrawEllipse(pen, x, y, d, d);
+                if (selected)
+                    using (var b = new SolidBrush(mark))
+                        g.FillEllipse(b, x + d * 0.25f, y + d * 0.25f, d * 0.5f, d * 0.5f);
+
+                int w = rows[i].Width - TextLeft - Theme.S(12), ty = rows[i].Y + Pad;
+                TextRenderer.DrawText(g, title, Theme.BodyBold, new Rectangle(TextLeft, ty, w, Theme.BodyBold.Height), Enabled ? Theme.Text : Theme.TextDisabled, Theme.LeftMiddle);
+                ty += Theme.BodyBold.Height + Theme.S(1);
+                TextRenderer.DrawText(g, detail, Theme.Small, new Rectangle(TextLeft, ty, w, rows[i].Bottom - ty), Enabled ? Theme.TextDim : Theme.TextDisabled, Theme.Wrapped);
+                if (i == _cursor) PaintFocus(g, r, Theme.Radius);
             }
         }
     }

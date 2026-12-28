@@ -57,6 +57,8 @@ namespace ReflowLink.Model {
         public double MaxTemperature { get; set; } = DefaultMaxTemperature;
 
         public const double DefaultMaxTemperature = 260;
+        /// <summary>Highest temperature limit that can be set (°C).</summary>
+        public const double HighestLimit = 400;
         public ControllerUnits Units { get; set; } = ControllerUnits.SecondsBased;
         /// <summary>True for the generic entry, whose units the user chooses.</summary>
         public bool CustomUnits { get; set; }

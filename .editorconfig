@@ -1,4 +1,4 @@
-# IR6500 Studio code style — Visual Studio and `dotnet format` read this file.
+# ReflowLink code style: Visual Studio and `dotnet format` read this file.
 root = true
 
 [*]
@@ -22,6 +22,19 @@ csharp_new_line_before_catch = false
 csharp_new_line_before_finally = false
 csharp_new_line_before_members_in_object_initializers = true
 csharp_new_line_before_members_in_anonymous_types = true
+
+# Modern C# (shown as Visual Studio suggestions)
+csharp_style_prefer_switch_expression = true:suggestion
+dotnet_style_prefer_collection_expression = when_types_loosely_match:suggestion
+csharp_style_implicit_object_creation_when_type_is_apparent = true:suggestion
+csharp_prefer_simple_using_statement = true:suggestion
+csharp_style_prefer_primary_constructors = true:suggestion
+csharp_style_pattern_matching_over_as_with_null_check = true:suggestion
+csharp_style_pattern_matching_over_is_with_cast_check = true:suggestion
+csharp_style_prefer_pattern_matching = true:suggestion
+csharp_style_prefer_not_pattern = true:suggestion
+csharp_style_prefer_local_over_anonymous_function = true:suggestion
+dotnet_style_prefer_compound_assignment = true:suggestion
 
 [*.{csproj,slnx,props,targets,xml,manifest}]
 indent_style = space

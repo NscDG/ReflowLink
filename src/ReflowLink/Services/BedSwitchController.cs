@@ -207,6 +207,8 @@ namespace ReflowLink.Services {
         /// straight back on (two needless A2 writes and relay clicks).
         /// </summary>
         private const double StaleSeconds = 5;
+        /// <summary>Longest time between readings: OUT2 is only switched when one arrives, a few times in each switching cycle.</summary>
+        public const int LongestPollIntervalMs = 1000;
         /// <summary>A bed reading outside this range is treated as a sensor fault.</summary>
         private const double MinValid = -50, MaxValid = 600;
 
@@ -228,6 +230,10 @@ namespace ReflowLink.Services {
         private int _pairedEvidence;
         // Set when bed control is switched on: a run already in progress then isn't taken over (it starts with the next run).
         private bool _freshEnable;
+        // The connection was closed since the last program state: a run that the next one shows was already going on.
+        private bool _newLink;
+        // Idle readings since Begin, while the run it was for hasn't been seen yet.
+        private int _idleSinceBegin;
         private string _noPlanReason = "No bed targets";
         private double _lastProcessTime = double.NaN;
         private int _failures;
@@ -324,17 +330,25 @@ namespace ReflowLink.Services {
         public Func<bool> IrHeldForBed { get; set; }
 
         /// <summary>Sets the plan for the run being started from ReflowLink (also fine after its first poll arrived).</summary>
-        public void Begin(BedPlan plan) {
+        /// <param name="stops"><see cref="Stops"/> from before the start: a stop from before that is over now.</param>
+        public void Begin(BedPlan plan, int? stops = null) {
+            if (stops == Stops) _stopHeld = false;
             if (!_enabled || _stopHeld) return;
             _plan = plan;
             _planFromBegin = plan != null;
+            _idleSinceBegin = 0;
+            _freshEnable = _newLink = false; // started here: not a run that was already going on
             _halted = false;
             Changed?.Invoke();
         }
 
+        /// <summary>How often <see cref="Stop"/> was called, to tell whether a start was overtaken by one.</summary>
+        public int Stops { get; private set; }
+
         /// <summary>Stop pressed: forget the run, switch the bed off now and keep it off until the next run starts.</summary>
         public void Stop() {
             if (!_enabled) return;
+            Stops++;
             _halted = true;
             _stopHeld = true;
             _plan = null;
@@ -363,7 +377,7 @@ namespace ReflowLink.Services {
                 if (pending != null && !pending.IsCompleted)
                     earlierLanded = await Task.WhenAny(pending, Task.Delay(timeoutMs)) == pending && pending.Status == TaskStatus.RanToCompletion;
                 // Write "off" and read it back inside the same bus lock.
-                var t = _ir.RunAsync(d => {
+                var t = _ir.RunStopAsync(d => {
                     d.SetBedSwitch(false);
                     return d.ReadBedAlarm() >= Pc410Device.BedOffThreshold;
                 });
@@ -431,7 +445,8 @@ namespace ReflowLink.Services {
                 _holdOff = false;
                 Out2 = null;
                 Alarm2 = null;
-                _wasActive = false;
+                _wasActive = _planFromBegin = false;
+                _newLink = true;
                 _plan = null;
                 BedTemperature = Setpoint = null;
                 Reason = "Not connected";
@@ -460,9 +475,10 @@ namespace ReflowLink.Services {
             bool freshA2 = t.Alarm2.HasValue && (LastWrite == null || t.Time > LastWrite.Value);
             if (freshA2) Alarm2 = t.Alarm2;
 
-            // A poll whose program state couldn't be read says nothing about starts and ends: keep the run as it was. A
-            // short gap is bridged; after that the bed isn't heated on a guess.
-            bool stateKnown = t.State != ProgramState.Unknown;
+            // A poll whose program state couldn't be read says nothing about starts and ends (nor does one that shows the state
+            // from before, because a command cut it short): keep the run as it was. A short gap is bridged; after that the bed
+            // isn't heated on a guess.
+            bool stateKnown = t.State != ProgramState.Unknown && !t.OldState;
             if (stateKnown) _lastStateAt = DateTime.Now;
             bool stateFresh = stateKnown || (DateTime.Now - _lastStateAt).TotalSeconds <= StaleSeconds;
             bool active = stateKnown ? t.State is ProgramState.Running or ProgramState.Hold : _wasActive;
@@ -476,12 +492,18 @@ namespace ReflowLink.Services {
                         _noPlanReason = "From the next run";
                     }
                 }
-                if (active && !_wasActive) StartRun(t);
+                if (active && !_wasActive) StartRun(t, _newLink);
+                _newLink = false;
                 if (!active && _wasActive) {
                     _plan = null; // program ended or stopped
                     _planFromBegin = false;
                     _halted = false;
                     _lastStep = null;
+                } else if (!active && _planFromBegin && ++_idleSinceBegin >= 2) {
+                    // Stopped on the front panel before a reading ever showed it running (the first idle one can be from
+                    // before the start): the next run may be another pattern.
+                    _plan = null;
+                    _planFromBegin = false;
                 }
                 if (!active) _stopHeld = false;
                 _wasActive = active;
@@ -538,7 +560,9 @@ namespace ReflowLink.Services {
 
             // Trust what the controller reports, then write only when OUT2 has to change.
             if (!_pending && freshA2) Out2 = t.Alarm2.Value < Pc410Device.BedOffThreshold;
-            if (!_pending && Out2 != WantOn && DateTime.Now >= _retryAfter) Write(WantOn);
+            // Switched off because the bed mustn't heat (not as part of regulating it), it goes ahead of everything else.
+            // After failed writes, only switching on is put off: off is tried again with every reading.
+            if (!_pending && Out2 != WantOn && (!WantOn || DateTime.Now >= _retryAfter)) Write(WantOn, urgent: active && why != null);
 
             Last = new Telemetry {
                 Time = t.Time,
@@ -554,7 +578,8 @@ namespace ReflowLink.Services {
         }
 
         /// <summary>A run has started (from ReflowLink or the front panel): fresh regulation, and the pattern's saved plan.</summary>
-        private void StartRun(Telemetry t) {
+        /// <param name="joined">It was already going on when this connection was made.</param>
+        private void StartRun(Telemetry t, bool joined) {
             _regulator.Reset();
             _proportioner.Reset();
             _paired = PairedHint;
@@ -582,6 +607,13 @@ namespace ReflowLink.Services {
                 _noPlanReason = "Bed target above limit";
                 return;
             }
+            if (joined && sync.HasBedProgram) {
+                // Nobody has run the bed's program meanwhile. Started now it would begin at step 1, and Wait for Bed would
+                // hold the IR wherever it is, even at its peak, until the bed has caught up. (One that follows the IR program
+                // just carries on.)
+                _noPlanReason = "From the next run";
+                return;
+            }
             _plan = BedPlan.From(sync, t.Pv ?? sync.IrTargets[0], BedTemperature ?? t.Pv ?? sync.BedTargets[0]);
             _planFromBegin = false;
         }
@@ -605,19 +637,22 @@ namespace ReflowLink.Services {
                 _offQueued = true;
                 return;
             }
-            if (_ir.IsConnected) Write(false);
+            if (_ir.IsConnected) Write(false, urgent: true);
         }
 
-        private async void Write(bool on) {
+        /// <param name="urgent">Like Stop: whatever uses the bus gives way (see <see cref="DeviceService.RunStopAsync{T}"/>).</param>
+        private async void Write(bool on, bool urgent) {
             _pending = true;
             try {
-                var task = _ir.RunAsync(d => d.SetBedSwitch(on));
+                var task = urgent ? _ir.RunStopAsync(d => d.SetBedSwitch(on)) : _ir.RunAsync(d => d.SetBedSwitch(on));
                 _pendingTask = task;
                 await task;
                 NoteWrite(on);
                 _failureReported = false;
                 _failures = 0;
                 LastError = "";
+            } catch (OperationCanceledException) {
+                Out2 = null; // gave way to a Stop, or the connection was closed: unknown until it's read or written again
             } catch (Exception ex) {
                 Out2 = null; // unknown: written again once the retry delay has passed
                 _failures++;
@@ -631,7 +666,7 @@ namespace ReflowLink.Services {
                 _pending = false;
                 if (_offQueued) {
                     _offQueued = false;
-                    if (_ir.IsConnected) Write(false);
+                    if (_ir.IsConnected) Write(false, urgent: true);
                 }
                 Changed?.Invoke();
             }

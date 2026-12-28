@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Xml;
 using System.Xml.Serialization;
 
@@ -163,7 +164,7 @@ namespace ReflowLink.Model {
             p.BedHoldback = bed?.Holdback;
             if (bed == null) return p;
             if (bed.Steps.Count != ir.Steps.Count)
-                warnings?.Add($"The bed controller has {bed.Steps.Count} step(s) in this pattern and the IR controller {ir.Steps.Count}.");
+                warnings?.Add($"The bed controller has {bed.Steps.Count} step{(bed.Steps.Count == 1 ? "" : "s")} in this pattern and the IR controller {ir.Steps.Count}.");
             for (int i = 0; i < p.Steps.Count; i++) {
                 if (i >= bed.Steps.Count) continue;
                 var b = bed.Steps[i];
@@ -182,6 +183,8 @@ namespace ReflowLink.Model {
             for (int i = 0; i < Steps.Count; i++) {
                 var s = Steps[i];
                 int n = i + 1;
+                // From a damaged file; it would pass every comparison below.
+                if (new[] { s.RampRate, s.Target, s.BedRampRate, s.BedTarget }.Any(double.IsNaN)) yield return $"Step {n} has a value that isn't a number.";
                 if (!(s.RampRate > 0)) yield return $"Step {n}: ramp rate must be greater than 0 °C/s.";
                 if (s.RampRate > 10) yield return $"Step {n}: ramp rate above 10 °C/s is not realistic for an IR heater.";
                 if (s.Target < 0) yield return $"Step {n}: target cannot be negative.";
@@ -214,11 +217,33 @@ namespace ReflowLink.Model {
 
         /// <summary>Saves the profile; the old file is only replaced once the new one is completely written.</summary>
         public void Save(string path) {
+            RemoveInvalidCharacters();
             var settings = new XmlWriterSettings { Indent = true, IndentChars = "  " };
             SafeFile.Write(path, stream => {
                 using var w = XmlWriter.Create(stream, settings);
                 Serializer.Serialize(w, this);
             });
+        }
+
+        /// <summary>
+        /// Takes characters out of the name and the notes that an XML file can't hold; they come with text pasted from other
+        /// programs (PowerPoint's line break, for one) and would make every save fail.
+        /// </summary>
+        internal void RemoveInvalidCharacters() {
+            Name = Clean(Name);
+            Notes = Clean(Notes);
+
+            static string Clean(string text) {
+                if (string.IsNullOrEmpty(text)) return text;
+                var sb = new StringBuilder(text.Length);
+                for (int i = 0; i < text.Length; i++) {
+                    char c = text[i];
+                    if (i + 1 < text.Length && char.IsSurrogatePair(c, text[i + 1])) sb.Append(c).Append(text[++i]);
+                    else if (c == '\v') sb.Append('\n');
+                    else if (XmlConvert.IsXmlChar(c)) sb.Append(c);
+                }
+                return sb.ToString();
+            }
         }
 
         public static ReflowProfile Load(string path) {
@@ -272,24 +297,57 @@ namespace ReflowLink.Model {
             return total;
         }
 
-        /// <summary>Lists how pattern <paramref name="b"/> differs from the editor's profile <paramref name="a"/> (bed targets when <paramref name="bed"/>).</summary>
+        /// <summary>Largest difference between two ramps (°C/s) that a controller's rounding explains.</summary>
+        private const double SameRamp = 0.0051;
+
+        /// <summary>
+        /// Lists how pattern <paramref name="b"/> differs from the editor's profile <paramref name="a"/>; with a
+        /// <paramref name="bed"/> heater also its ramps, targets and holdback, and the waits.
+        /// </summary>
         public static List<string> Differences(ReflowProfile a, ReflowProfile b, bool bed) {
             var c = System.Globalization.CultureInfo.InvariantCulture;
             var list = new List<string>();
             if (a.Steps.Count != b.Steps.Count) list.Add($"Steps: editor {a.Steps.Count}, pattern {b.Steps.Count}.");
-            for (int i = 0; i < Math.Min(a.Steps.Count, b.Steps.Count); i++) {
-                var x = a.Steps[i];
-                var y = b.Steps[i];
-                if (Math.Abs(x.RampRate - y.RampRate) > 0.011) list.Add($"Step {i + 1} ramp: editor {x.RampRate.ToString("0.##", c)}, pattern {y.RampRate.ToString("0.##", c)} °C/s.");
-                if (Math.Abs(x.Target - y.Target) > 0.11) list.Add($"Step {i + 1} target: editor {x.Target.ToString("0.#", c)}, pattern {y.Target.ToString("0.#", c)} °C.");
-                if (x.HoldSeconds != y.HoldSeconds) list.Add($"Step {i + 1} hold: editor {x.HoldSeconds} s, pattern {y.HoldSeconds} s.");
-                if (bed && Math.Abs(x.BedRampRate - y.BedRampRate) > 0.011)
-                    list.Add($"Step {i + 1} bed ramp: editor {x.BedRampRate.ToString("0.##", c)}, pattern {y.BedRampRate.ToString("0.##", c)} °C/s.");
-                if (bed && Math.Abs(x.BedTarget - y.BedTarget) > 0.11) list.Add($"Step {i + 1} bed target: editor {x.BedTarget.ToString("0.#", c)}, pattern {y.BedTarget.ToString("0.#", c)} °C.");
+            void Compare(string what, double x, double y, double tolerance, string format, string unit) {
+                if (Math.Abs(x - y) > tolerance) list.Add($"{what}: editor {x.ToString(format, c)}, pattern {y.ToString(format, c)} {unit}.");
             }
-            if (a.Holdback.HasValue && b.Holdback.HasValue && Math.Abs(a.Holdback.Value - b.Holdback.Value) > 0.05)
-                list.Add($"Holdback: editor {a.Holdback.Value.ToString("0.#", c)}, controller {b.Holdback.Value.ToString("0.#", c)} °C.");
+            static string Waits(ProfileStep s) => (s.WaitForBed, s.WaitForIr) switch {
+                (true, true) => "for bed and IR",
+                (true, false) => "for bed",
+                (false, true) => "for IR",
+                _ => "none",
+            };
+            for (int i = 0; i < Math.Min(a.Steps.Count, b.Steps.Count); i++) {
+                ProfileStep x = a.Steps[i], y = b.Steps[i];
+                string step = $"Step {i + 1}";
+                Compare(step + " ramp", x.RampRate, y.RampRate, SameRamp, "0.####", "°C/s");
+                Compare(step + " target", x.Target, y.Target, 0.11, "0.#", "°C");
+                Compare(step + " hold", x.HoldSeconds, y.HoldSeconds, 0, "0", "s");
+                if (!bed) continue;
+                Compare(step + " bed ramp", x.BedRampRate, y.BedRampRate, SameRamp, "0.####", "°C/s");
+                Compare(step + " bed target", x.BedTarget, y.BedTarget, 0.11, "0.#", "°C");
+                if (Waits(x) != Waits(y)) list.Add($"{step} waits: editor {Waits(x)}, pattern {Waits(y)}.");
+            }
+            // One setting for all patterns, so it's the controller's rather than the pattern's.
+            void Holdback(string what, double? x, double? y) {
+                if (x is double e && y is double h && Math.Abs(e - h) > 0.05) list.Add($"{what}: editor {e.ToString("0.#", c)}, controller {h.ToString("0.#", c)} °C.");
+            }
+            Holdback("Holdback", a.Holdback, b.Holdback);
+            if (bed) Holdback("Bed holdback", a.BedHoldback, b.BedHoldback);
             return list;
+        }
+
+        /// <summary>
+        /// Both profiles run the same steps, as far as a pattern can tell: a controller rounds what it's given (a ramp in
+        /// °C/min with one decimal, a hold in minutes). The bed's ramps and targets only count when there is a
+        /// <paramref name="bed"/>. Names, notes and the waits, which a controller doesn't keep, are left out.
+        /// </summary>
+        public static bool SameProgram(ReflowProfile a, ReflowProfile b, bool bed) {
+            if (a == null || b == null) return false;
+            List<ProfileStep> x = a.ForController().Steps, y = b.ForController().Steps;
+            return x.Count == y.Count && x.Zip(y, (s, t) =>
+                Math.Abs(s.Target - t.Target) <= 0.11 && Math.Abs(s.RampRate - t.RampRate) <= SameRamp && Math.Abs(s.HoldSeconds - t.HoldSeconds) <= 3
+                && (!bed || (Math.Abs(s.BedTarget - t.BedTarget) <= 0.11 && Math.Abs(s.BedRampRate - t.BedRampRate) <= SameRamp))).All(same => same);
         }
 
         /// <summary>
@@ -418,7 +476,7 @@ namespace ReflowLink.Model {
 
         public static string FormatDuration(double seconds) {
             if (double.IsNaN(seconds) || seconds < 0) seconds = 0;
-            var ts = TimeSpan.FromSeconds(Math.Round(seconds));
+            var ts = TimeSpan.FromSeconds(Math.Round(Math.Min(seconds, 999 * 3600))); // a mistyped target can take any time
             return ts.TotalHours >= 1 ? $"{(int)ts.TotalHours}:{ts.Minutes:00}:{ts.Seconds:00}" : $"{ts.Minutes}:{ts.Seconds:00}";
         }
     }
@@ -441,7 +499,7 @@ namespace ReflowLink.Model {
         /// </summary>
         public static readonly Preset[] All = [
             new() {
-                Title = "Lead-free solder (SAC305) — starting point",
+                Title = "Lead-free solder (SAC305), starting point",
                 Create = () => WithWaits(new ReflowProfile {
                     Name = "Lead-free SAC305",
                     Notes = "Example profile. The board sensor usually reads below the joint temperature; verify with an external thermocouple.",
@@ -460,7 +518,7 @@ namespace ReflowLink.Model {
                 })
             },
             new() {
-                Title = "Leaded solder (Sn63/Pb37) — starting point",
+                Title = "Leaded solder (Sn63/Pb37), starting point",
                 Create = () => WithWaits(new ReflowProfile {
                     Name = "Leaded Sn63Pb37",
                     Notes = "Example profile. Tune ramp rates and hold times for your board and sensor placement.",

@@ -30,8 +30,19 @@ namespace ReflowLink.UI {
         /// <summary>Raised when <see cref="Tuning"/> is replaced.</summary>
         public event Action TuningChanged;
 
+        private bool _autoTuneRunning;
+
         /// <summary>True while the controller's auto-tune runs (kept up to date by its Control Tuning page).</summary>
-        public bool AutoTuneRunning { get; set; }
+        public bool AutoTuneRunning {
+            get => _autoTuneRunning;
+            set {
+                if (_autoTuneRunning == value) return;
+                _autoTuneRunning = value;
+                AutoTuneChanged?.Invoke();
+            }
+        }
+
+        public event Action AutoTuneChanged;
 
         public void SetTuning(TuningSnapshot snapshot) {
             Tuning = snapshot ?? TuningSnapshot.Factory();
@@ -50,12 +61,16 @@ namespace ReflowLink.UI {
             Ir = new ControllerChannel("Top IR", "IR", device, false);
             BedChannel = new ControllerChannel("Bed Heat", "Bed", bed, true);
             // The bed switch handles each poll before the coordinator, so Wait for Bed sees the bed values of the same poll.
-            BedSwitch = new BedSwitchController(device, settings) { KnownPattern = slot => slot is >= 0 and <= 9 ? SlotProfiles[slot] : null };
-            Sync = new SyncCoordinator(device, bed) { MaxWaitMinutes = settings.MaxWaitMinutes };
-            Sync.PairedHint = BedSwitch.PairedHint = settings.SegmentsPaired;
+            BedSwitch = new BedSwitchController(device, settings) {
+                KnownPattern = slot => slot is >= 0 and <= 9 ? SlotProfiles[slot] : null,
+                PairedHint = settings.SegmentsPaired,
+            };
+            Sync = new SyncCoordinator(device, bed) { MaxWaitMinutes = settings.MaxWaitMinutes, PairedHint = settings.SegmentsPaired };
             Sync.PairedDetected += LearnPairedSegments;
             BedSwitch.PairedDetected += LearnPairedSegments;
             _blockedSlots = [.. settings.BlockedPatterns];
+            device.StateChanged += (s, e) => OnConnected(Ir);
+            bed.StateChanged += (s, e) => OnConnected(BedChannel);
             _irUnits = settings.Units;
             _bedUnits = settings.Bed.Units;
             _warnOnUnitChange = settings.StationChosen;
@@ -88,6 +103,9 @@ namespace ReflowLink.UI {
         /// <summary>Checks GitHub for a newer release (set up by the main window).</summary>
         public UpdateNotifier Updates { get; set; }
 
+        /// <summary>Asks what to do with unsaved changes in the profile editor; false to stay (set up by the main window).</summary>
+        public Func<bool> ConfirmUnsaved { get; set; }
+
         /// <summary>Bed heat hardware chosen in Settings.</summary>
         public BedMode BedMode => Settings.Bed.Mode;
 
@@ -118,8 +136,42 @@ namespace ReflowLink.UI {
         /// <summary>Profiles known to be stored in controller patterns 0..9 (read or written this session).</summary>
         public readonly ReflowProfile[] SlotProfiles = new ReflowProfile[10];
 
-        /// <summary>Patterns the controller rejected while being written; they can't be started until rewritten.</summary>
-        private readonly HashSet<int> _blockedSlots;
+        // Patterns the controller rejected while being written; they can't be started until rewritten. What happens in the
+        // simulator says nothing about the station: it has its own, which aren't saved.
+        private readonly HashSet<int> _blockedSlots, _simulatorBlocks = [];
+
+        private HashSet<int> Blocks => Device.IsConnected && Device.IsSimulator ? _simulatorBlocks : _blockedSlots;
+
+        // Which controllers the known profiles belong to (port and address, or the simulator).
+        private string _irLink, _bedLink;
+
+        /// <summary>
+        /// Another controller than before is connected: what's known about the patterns belongs to the previous one. Tried in
+        /// the simulator, a profile would otherwise seem to be in the station's pattern as well.
+        /// </summary>
+        private void OnConnected(ControllerChannel channel) {
+            if (channel.Device.State != LinkStatus.Connected) return;
+            string link = $"{channel.Device.LinkName.Split(',')[0]}/{channel.Device.Address}"; // the port, or "Simulator"
+            ref string known = ref channel.IsBed ? ref _bedLink : ref _irLink;
+            if (known == link) return;
+            bool other = known != null;
+            known = link;
+            if (other) ForgetPatterns();
+            else if (!channel.IsBed) SlotProfilesChanged?.Invoke(); // the simulator's own blocks may show now
+        }
+
+        private void ForgetPatterns() {
+            Array.Clear(SlotProfiles, 0, SlotProfiles.Length);
+            SlotProfilesChanged?.Invoke();
+        }
+
+        /// <summary>
+        /// A pattern was read or written, which also selects it on the controller: the Dashboard selects it too, so that
+        /// Start runs the pattern that was just prepared.
+        /// </summary>
+        public event Action<int> PatternPrepared;
+
+        public void NotePrepared(int slot) => PatternPrepared?.Invoke(slot);
 
         public event Action SlotProfilesChanged;
         public event Action<string, StatusKind> StatusChanged;
@@ -131,9 +183,16 @@ namespace ReflowLink.UI {
         public event Action StationChanged;
         /// <summary>Raised after the bed heat hardware (<see cref="BedMode"/>) or an IN2 reading is switched.</summary>
         public event Action BedEnabledChanged;
+        /// <summary>Raised after a connection setting (port, baud rate, simulator…) was changed.</summary>
+        public event Action ConnectionSettingsChanged;
+
+        public void NoteConnectionSettings() => ConnectionSettingsChanged?.Invoke();
 
         /// <summary>An operation or a Stop is talking to the controllers.</summary>
         public bool Busy => _busy > 0 || _stopping > 0;
+
+        /// <summary>A Stop is on its way (what went wrong with one may still be on the screen).</summary>
+        public bool Stopping => _stopping > 0;
 
         /// <summary>Counts Stop requests, so an operation that finishes after a Stop can tell it was overtaken.</summary>
         public int StopCount { get; private set; }
@@ -155,12 +214,36 @@ namespace ReflowLink.UI {
                     return false;
                 }
             }
+            LetGo();
             Settings.Bed.Mode = mode;
             Settings.Bed.Enabled = mode == BedMode.SecondPc410;
             ApplyBedMode();
             Settings.Save();
             BedEnabledChanged?.Invoke();
             return true;
+        }
+
+        /// <summary>
+        /// Resumes a controller that's only on hold to wait for the other heater, before its connection is closed or the bed
+        /// hardware changes: nobody would do it afterwards.
+        /// </summary>
+        /// <param name="quiet">Don't open a window if it can't be confirmed (Windows is shutting down).</param>
+        public void LetGo(bool quiet = false) {
+            if (Sync.HeldByUser) {
+                // Somebody has put one of them on hold: the one that waits for it mustn't go on alone.
+                Sync.UserHold = true;
+                return;
+            }
+            if (!Sync.HoldsAnything) return;
+            bool ok;
+            try {
+                ok = BusyDialog.Run(Owner, "Resuming the program…", Sync.LetGoAsync);
+            } catch {
+                ok = false;
+            }
+            if (!ok && !quiet) DarkDialog.Show(Owner, "Program may still be on hold",
+                "A program was on hold to wait for the other heater, and its controller didn't confirm that it goes on. "
+                + "Resume or stop it on the station's front panel.", DialogTone.Warning, ["OK"]);
         }
 
         /// <summary>Tells the controllers and services what to read and do for the current bed and IN2 settings.</summary>
@@ -174,28 +257,53 @@ namespace ReflowLink.UI {
             BedSwitch.Enabled = single;
             Device.ReadIn2 = single || Settings.ReadIn2;
             Device.ReadAlarm2 = single;
+            Device.LongestPollIntervalMs = single ? BedSwitchController.LongestPollIntervalMs : int.MaxValue;
             Bed.ReadIn2 = DualBed && Settings.Bed.ReadIn2;
         }
 
         public void SetSlotProfile(int slot, ReflowProfile p) {
             if (slot is < 0 or > 9) return;
             SlotProfiles[slot] = p?.Clone();
+            if (p?.Holdback is double ir) SetHoldback(false, ir);
+            if (DualBed && p?.BedHoldback is double bed) SetHoldback(true, bed);
             SlotProfilesChanged?.Invoke();
         }
 
-        public bool IsSlotBlocked(int slot) => _blockedSlots.Contains(slot);
+        /// <summary>
+        /// A controller's holdback was read or written: it has one for all patterns, so it's now the holdback of every
+        /// pattern that's known here.
+        /// </summary>
+        public void NoteHoldback(bool bed, double value) {
+            SetHoldback(bed, value);
+            SlotProfilesChanged?.Invoke();
+        }
+
+        private void SetHoldback(bool bed, double value) {
+            foreach (var known in SlotProfiles) {
+                if (known == null) continue;
+                if (bed) known.BedHoldback = value;
+                else known.Holdback = value;
+            }
+            // The waits go by it too, also for a run that's started on the front panel later on.
+            foreach (var saved in Settings.PatternSyncs) {
+                if (bed) saved.BedHoldback = value;
+                else saved.IrHoldback = value;
+            }
+        }
+
+        public bool IsSlotBlocked(int slot) => Blocks.Contains(slot);
 
         /// <summary>Marks a pattern as unusable after the controller rejected part of a profile.</summary>
         public void BlockSlot(int slot) {
             if (slot is < 0 or > 9) return;
-            _blockedSlots.Add(slot);
+            Blocks.Add(slot);
             SlotProfiles[slot] = null;
             SaveBlockedSlots();
             SlotProfilesChanged?.Invoke();
         }
 
         public void UnblockSlot(int slot) {
-            if (!_blockedSlots.Remove(slot)) return;
+            if (!Blocks.Remove(slot)) return;
             SaveBlockedSlots();
             SlotProfilesChanged?.Invoke();
         }
@@ -207,11 +315,11 @@ namespace ReflowLink.UI {
         }
 
         public string SlotLabel(int slot) {
-            if (_blockedSlots.Contains(slot)) return $"Pattern {slot}  ·  rejected, write a valid profile";
+            if (IsSlotBlocked(slot)) return $"Pattern {slot}: rejected, write it again";
             var p = SlotProfiles[slot];
             if (p == null) return $"Pattern {slot}";
-            string name = string.IsNullOrWhiteSpace(p.Name) ? $"{p.Steps.Count} step(s)" : p.Name;
-            return $"Pattern {slot}  ·  {name}";
+            string name = string.IsNullOrWhiteSpace(p.Name) ? (p.Steps.Count == 1 ? "1 step" : $"{p.Steps.Count} steps") : p.Name;
+            return $"Pattern {slot}: {name}";
         }
 
         public IEnumerable<string> SlotLabels() {
@@ -262,8 +370,7 @@ namespace ReflowLink.UI {
             Sync.PairedHint = BedSwitch.PairedHint = Settings.SegmentsPaired;
             Settings.Save();
             if ((irChanged || bedChanged) && _warnOnUnitChange) {
-                Array.Clear(SlotProfiles, 0, SlotProfiles.Length);
-                SlotProfilesChanged?.Invoke();
+                ForgetPatterns();
                 string which = irChanged && bedChanged ? "both controllers" : irChanged ? "the Top IR controller" : "the Bed Heat controller";
                 DarkDialog.Show(Owner, "Controller units changed",
                     $"The ramp and hold units of {which} changed. Patterns already stored in the controller were written for the old units, "
@@ -326,32 +433,52 @@ namespace ReflowLink.UI {
             _stopping++;
             BusyChanged?.Invoke();
             SetStatus("Stopping the program…");
-            string[] errors;
+            List<string> failed;
             try {
-                // Each controller gets its Stop as soon as its own bus is free; one waiting doesn't delay the other.
-                errors = await Task.WhenAll(targets.Select(async ch => {
-                    try {
-                        await ch.Device.RunAsync(d => d.Stop());
-                        return null;
-                    } catch (Exception ex) {
-                        return $"{ch.Name}: {DeviceService.Describe(ex)}";
-                    }
-                }));
+                failed = await StopHeatingAsync(targets);
             } finally {
                 _stopping--;
                 BusyChanged?.Invoke();
                 Device.PollNow();
                 Bed.PollNow();
             }
-            var failed = errors.Where(e => e != null).ToList();
             if (failed.Count == 0) {
-                SetStatus("Stop sent", StatusKind.Success);
+                SetStatus("Stopped", StatusKind.Success);
                 return true;
             }
-            string msg = "Couldn't stop every controller. " + string.Join(" ", failed);
+            string msg = (targets.Count == 1 ? "Couldn't stop the program. " : "Couldn't stop every controller. ") + string.Join(" ", failed);
             SetStatus(msg, StatusKind.Error);
             DarkDialog.Error(Owner, "Stop failed", msg + "\n\nStop the program on the station's front panel.");
             return false;
+        }
+
+        /// <summary>Stops the program, or an auto-tune, on these controllers and makes sure of it.</summary>
+        /// <param name="limitMs">The longest to wait for each of them.</param>
+        /// <returns>What went wrong, one text for each controller that didn't confirm it.</returns>
+        public static async Task<List<string>> StopHeatingAsync(IReadOnlyCollection<ControllerChannel> targets, int limitMs = Timeout.Infinite) {
+            async Task<string> Tell(ControllerChannel channel, Action<Pc410Device> stop) {
+                try {
+                    var sent = channel.Device.RunStopAsync(stop);
+                    if (await Task.WhenAny(sent, Task.Delay(limitMs)) != sent) return $"{channel.Name}: no answer in time";
+                    await sent;
+                    return null;
+                } catch (Exception ex) {
+                    return $"{channel.Name}: {DeviceService.Describe(ex)}";
+                }
+            }
+            // Each is told once before making sure of it: on a shared port, one that doesn't answer holds up the other. There
+            // they're told in turn, the Top IR first.
+            if (targets.Count > 1) {
+                bool shared = targets.Select(ch => ch.Device.PortName).Distinct(StringComparer.OrdinalIgnoreCase).Count() < targets.Count;
+                var told = new List<Task>();
+                foreach (var channel in targets) {
+                    told.Add(Tell(channel, d => d.StopOnce()));
+                    if (shared) await told[told.Count - 1];
+                }
+                await Task.WhenAll(told);
+            }
+            var errors = await Task.WhenAll(targets.Select(ch => Tell(ch, d => d.StopHeating())));
+            return [.. errors.Where(e => e != null)];
         }
 
         private async Task<(bool ok, T result)> RunCoreAsync<T>(string label, Func<bool> ensure, Func<IProgress<OperationProgress>, CancellationToken, Task<T>> run) {
@@ -374,14 +501,14 @@ namespace ReflowLink.UI {
             });
             try {
                 var r = await run(progress, cts.Token);
-                SetStatus(label + " — done", StatusKind.Success);
+                SetStatus(label + ": done", StatusKind.Success);
                 return (true, r);
             } catch (OperationCanceledException) {
-                SetStatus(label + " — cancelled by Stop", StatusKind.Warning);
+                SetStatus(label + ": cancelled by Stop", StatusKind.Warning);
                 return (false, default(T));
             } catch (ProfileRejectedException ex) {
                 if (ex.PatternChanged) BlockSlot(ex.Slot);
-                string title = ex.Interrupted && stops != StopCount ? label + " stopped"
+                string title = ex.Interrupted ? label + (stops != StopCount ? " stopped" : " interrupted")
                     : ex.PatternChanged ? "Profile rejected by the controller" : label + " refused";
                 SetStatus(title, StatusKind.Error);
                 DarkDialog.Error(Owner, title, ex.Message);
@@ -418,49 +545,52 @@ namespace ReflowLink.UI {
     /// <summary>Base class for the main content pages.</summary>
     [System.ComponentModel.DesignerCategory("Code")]
     public class PageBase : UserControl {
-        public PageBase(AppState state, string title, string subtitle) {
+        private string _subtitle;
+
+        public PageBase(AppState state, string title, string subtitle = "") {
             State = state;
             Title = title;
-            Subtitle = subtitle;
+            _subtitle = subtitle;
             BackColor = Theme.Window;
             ForeColor = Theme.Text;
             Font = Theme.Body;
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
+            HeaderTools = new FlowLayoutPanel {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = false,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty,
+            };
         }
 
         protected AppState State { get; }
         public string Title { get; }
-        public string Subtitle { get; }
+
+        /// <summary>Second line of the page header. Pages with something to say about their state put it here.</summary>
+        public string Subtitle {
+            get => _subtitle;
+            protected set {
+                if (_subtitle == value) return;
+                _subtitle = value ?? "";
+                SubtitleChanged?.Invoke();
+            }
+        }
+
+        public event Action SubtitleChanged;
+
+        /// <summary>The page's main actions; the main window shows them at the right end of the page header.</summary>
+        public FlowLayoutPanel HeaderTools { get; }
+
+        protected void AddHeaderTools(params Control[] tools) {
+            foreach (var t in tools) t.Margin = new Padding(Theme.S(8), 0, 0, 0);
+            HeaderTools.Controls.AddRange(tools);
+        }
 
         public virtual void OnShown() { }
 
         /// <summary>Lets a page handle keyboard shortcuts (Ctrl+S…) while it is visible.</summary>
         public virtual bool HandleShortcut(Keys keys) => false;
-
-        // ---- small layout helpers shared by pages
-
-        protected static TableLayoutPanel Table(int columns, int rows) {
-            var t = new TableLayoutPanel {
-                ColumnCount = columns,
-                RowCount = rows,
-                BackColor = Color.Transparent,
-                Margin = Padding.Empty,
-                Padding = Padding.Empty,
-            };
-            return t;
-        }
-
-        protected static FlowLayoutPanel Flow(FlowDirection dir = FlowDirection.LeftToRight, bool wrap = false) {
-            return new FlowLayoutPanel {
-                FlowDirection = dir,
-                WrapContents = wrap,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                BackColor = Color.Transparent,
-                Margin = Padding.Empty,
-                Padding = Padding.Empty,
-            };
-        }
     }
 }

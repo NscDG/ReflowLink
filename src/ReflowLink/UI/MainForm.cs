@@ -16,7 +16,9 @@ using ReflowLink.UI.Pages;
 
 namespace ReflowLink.UI {
     [System.ComponentModel.DesignerCategory("Code")]
-    public sealed class MainForm : Form {
+    public sealed class MainForm : Form, IMessageFilter {
+        private const int RailWidth = 212;
+
         private readonly AppState _state;
         private readonly DeviceService _device, _bedDevice;
         private readonly Panel _pageHost;
@@ -26,7 +28,9 @@ namespace ReflowLink.UI {
         private readonly ToolTip _navTip = Theme.CreateToolTip();
         private readonly DashboardPage _dashboard;
         private readonly ProfilesPage _profiles;
-        private readonly ConnectionBox _irBox, _bedBox;
+        private readonly SettingsPage _settings;
+        private readonly Stack _connections;
+        private readonly ConnectionPanel _irLink, _bedLink;
         private readonly ThemedLabel _statusText;
         private readonly ModernProgressBar _progress;
         private readonly Timer _statusFade = new() { Interval = 8000 };
@@ -53,62 +57,48 @@ namespace ReflowLink.UI {
             _state = new AppState(settings, _device, _bedDevice) { Owner = this };
 
             // ---------------------------------------------------------------- sidebar
-            var sidebar = new Panel { Dock = DockStyle.Left, Width = Theme.S(236), BackColor = Theme.Sidebar };
-            var brand = new BrandPanel { Dock = DockStyle.Top, Height = Theme.S(84), Subtitle = settings.StationChosen ? settings.Station.Name : "PC410 controller" };
+            var sidebar = new Panel { Dock = DockStyle.Left, Width = Theme.S(RailWidth), BackColor = Theme.Sidebar };
+            var brand = new BrandPanel { Dock = DockStyle.Top, Height = Theme.S(64), Subtitle = settings.StationChosen ? settings.Station.Name : "PC410 controller" };
 
-            // Fills the space between the brand and the connection boxes, and scrolls on very small screens.
-            var navStack = new FlowLayoutPanel {
-                Dock = DockStyle.Fill,
-                AutoScroll = true,
-                FlowDirection = FlowDirection.TopDown,
-                WrapContents = false,
-                Height = Theme.S(9 * 44 + 4 * 30 + 12),
-                BackColor = Theme.Sidebar,
-                Padding = new Padding(0, Theme.S(4), 0, 0),
-            };
+            // Fits the smallest window; on an even smaller screen it scrolls.
+            var navStack = new Stack(1) { Padding = Theme.Pad(0, 10, 0, 8) };
             void AddNav(string key, string text, Glyph glyph) {
-                var b = new NavButton(text, glyph) { Width = Theme.S(236), Margin = new Padding(0, 0, 0, Theme.S(2)) };
+                var b = navStack.Add(new NavButton(text, glyph));
                 b.Click += (s, e) => ShowPage(key);
-                navStack.Controls.Add(b);
                 _nav[key] = b;
             }
-            void AddHeader(string text) => navStack.Controls.Add(new NavHeader(text) { Width = Theme.S(236), Margin = Padding.Empty });
-            AddHeader("Overview");
             AddNav("dashboard", "Dashboard", Glyph.Dashboard);
             AddNav("profiles", "Profiles", Glyph.Profile);
-            AddHeader("Top IR");
+            navStack.Add(new NavHeader("Top IR"));
             AddNav("tuning", "Control Tuning", Glyph.Tune);
             AddNav("console", "Console", Glyph.Console);
-            AddHeader("Bed Heat");
+            navStack.Add(new NavHeader("Bed Heat"));
             AddNav("bedswitch", "Switching", Glyph.Spark);
             AddNav("bedtuning", "Control Tuning", Glyph.Tune);
             AddNav("bedconsole", "Console", Glyph.Console);
-            AddHeader("ReflowLink");
+            navStack.Add(new NavHeader("ReflowLink"));
             AddNav("settings", "Settings", Glyph.Settings);
             AddNav("backup", "Backup & Restore", Glyph.Save);
 
-            // Connection blocks at the bottom of the sidebar: top IR, then bed heat
-            _irBox = new ConnectionBox("Top IR Connection") { Dock = DockStyle.Top };
-            _irBox.Button.Click += async (s, e) => await ToggleConnection();
-            _bedBox = new ConnectionBox("Bed Heat Control") { Dock = DockStyle.Top, Margin = Padding.Empty };
-            _bedBox.Button.Click += async (s, e) => await ToggleBedConnection();
-            var connWrap = new Panel { Dock = DockStyle.Bottom, Height = _irBox.Height * 2 + Theme.S(8 + 12), Padding = Theme.Pad(12, 0, 12, 12), BackColor = Theme.Sidebar };
-            var gap = new Panel { Dock = DockStyle.Top, Height = Theme.S(8), BackColor = Theme.Sidebar };
-            connWrap.Controls.Add(_bedBox);
-            connWrap.Controls.Add(gap);
-            connWrap.Controls.Add(_irBox);
+            // The connections at the bottom of the sidebar: top IR, then bed heat (when there is one)
+            _connections = new Stack(10) { Dock = DockStyle.Bottom, Padding = Theme.Pad(20, 14, 12, 14) };
+            _irLink = _connections.Add(new ConnectionPanel("Top IR"));
+            _irLink.Button.Click += async (s, e) => await ToggleConnection();
+            _bedLink = _connections.Add(new ConnectionPanel("Bed Heat"));
+            _bedLink.Button.Click += async (s, e) => await ToggleBedConnection();
 
-            Theme.ApplyDarkScrollbars(navStack);
-            sidebar.Controls.Add(navStack);
+            sidebar.Controls.Add(new ScrollHost(navStack) { BackColor = Theme.Sidebar });
+            sidebar.Controls.Add(new Divider(1));
             sidebar.Controls.Add(brand);
-            sidebar.Controls.Add(connWrap);
+            sidebar.Controls.Add(_connections);
 
             // ---------------------------------------------------------------- status bar
-            var statusBar = new Panel { Dock = DockStyle.Bottom, Height = Theme.S(30), BackColor = Theme.Sidebar, Padding = Theme.Pad(24, 0, 16, 0) };
+            var statusBar = new Panel { Dock = DockStyle.Bottom, Height = Theme.S(28), BackColor = Theme.Sidebar, Padding = Theme.Pad(24, 0, 24, 0) };
             _statusText = new ThemedLabel("Ready", Theme.Small, Theme.TextDim) { AutoSize = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
-            var copyright = new ThemedLabel("© 2026 Marius Sumutiu", Theme.Small, Theme.TextFaint) { AutoSize = false, Dock = DockStyle.Right, Width = Theme.S(170), TextAlign = ContentAlignment.MiddleRight };
-            var progHost = new Panel { Dock = DockStyle.Right, Width = Theme.S(200), BackColor = Theme.Sidebar, Padding = new Padding(Theme.S(16), Theme.S(13), Theme.S(16), Theme.S(13)) };
-            _progress = new ModernProgressBar { Dock = DockStyle.Fill, Visible = false };
+            var copyright = new ThemedLabel("© 2026 Marius Sumutiu", Theme.Small, Theme.TextFaint) { AutoSize = false, Dock = DockStyle.Right, TextAlign = ContentAlignment.MiddleRight };
+            copyright.Width = copyright.GetPreferredSize(Size.Empty).Width;
+            var progHost = new Panel { Dock = DockStyle.Right, Width = Theme.S(200), BackColor = Theme.Sidebar, Padding = Theme.Pad(20, 12, 20, 12), Visible = false };
+            _progress = new ModernProgressBar { Dock = DockStyle.Fill };
             progHost.Controls.Add(_progress);
             statusBar.Controls.Add(_statusText);
             statusBar.Controls.Add(progHost);
@@ -116,8 +106,8 @@ namespace ReflowLink.UI {
             _statusText.BringToFront();
 
             // ---------------------------------------------------------------- content
-            var content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Window, Padding = Theme.Pad(28, 20, 28, 20) };
-            _header = new PageHeader { Dock = DockStyle.Top, Height = Theme.S(70) };
+            var content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Window, Padding = Theme.Pad(24, 0, 24, 20) };
+            _header = new PageHeader { Dock = DockStyle.Top, Height = Theme.S(68) };
             _pageHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Window };
             content.Controls.Add(_pageHost);
             content.Controls.Add(_header);
@@ -126,10 +116,14 @@ namespace ReflowLink.UI {
             Controls.Add(statusBar);
             Controls.Add(sidebar);
             content.BringToFront();
+            // Tab goes through the window as it's read: sidebar, the page's header, the page.
+            sidebar.TabIndex = _header.TabIndex = 0;
+            content.TabIndex = _pageHost.TabIndex = 1;
 
             // ---------------------------------------------------------------- pages
             _dashboard = new DashboardPage(_state);
             _profiles = new ProfilesPage(_state);
+            _settings = new SettingsPage(_state);
             AddPage("dashboard", _dashboard);
             AddPage("profiles", _profiles);
             AddPage("tuning", new TuningPage(_state, _state.Ir));
@@ -137,21 +131,26 @@ namespace ReflowLink.UI {
             AddPage("bedtuning", new TuningPage(_state, _state.BedChannel));
             AddPage("console", new ConsolePage(_state, _state.Ir));
             AddPage("bedconsole", new ConsolePage(_state, _state.BedChannel));
-            AddPage("settings", new SettingsPage(_state));
+            AddPage("settings", _settings);
             AddPage("backup", new BackupPage(_state));
             // Offers a newer release only while nothing is going on: no run, no operation, no other dialog open.
+            _state.ConfirmUnsaved = _profiles.ConfirmClose;
             _state.Updates = new UpdateNotifier(_state, this, () => !_dashboard.IsProgramActive && !_state.Busy && ActiveForm == this);
 
             // ---------------------------------------------------------------- wiring
-            _state.StatusChanged += SetStatus;
+            _state.StatusChanged += ShowStatus;
             _state.ProgressChanged += p => {
-                _progress.Visible = p.HasValue;
+                progHost.Visible = p.HasValue;
                 _progress.Indeterminate = p.HasValue && p.Value < 0;
                 if (p.HasValue && p.Value >= 0) _progress.Value = p.Value;
             };
-            _state.NavigateRequested += ShowPage;
+            _state.NavigateRequested += key => {
+                if (key == "settings") ShowConnectionSettings();
+                else ShowPage(key);
+            };
             _state.StationChanged += () => brand.Subtitle = _state.Settings.Station.Name;
             _state.BusyChanged += UpdateConnectionUi;
+            _state.ConnectionSettingsChanged += UpdateConnectionUi;
             _device.StateChanged += (s, e) => { UpdateConnectionUi(); UpdateTitle(); };
             _bedDevice.StateChanged += (s, e) => { UpdateConnectionUi(); UpdateTitle(); };
             _state.BedEnabledChanged += () => {
@@ -159,7 +158,7 @@ namespace ReflowLink.UI {
                 UpdateConnectionUi();
                 UpdateNav();
             };
-            _state.BedSwitch.CommandFailed += msg => SetStatus(msg, StatusKind.Error);
+            _state.BedSwitch.CommandFailed += msg => _state.SetStatus(msg, StatusKind.Error);
             _dashboard.ActiveChanged += active => UpdateTitle();
             _statusFade.Tick += (s, e) => { _statusFade.Stop(); _statusText.ForeColor = Theme.TextFaint; };
 
@@ -167,6 +166,7 @@ namespace ReflowLink.UI {
             UpdateConnectionUi();
             UpdateNav();
             ShowPage("dashboard");
+            Application.AddMessageFilter(this);
         }
 
         /// <summary>Sidebar pages that need bed hardware are faded out unless that hardware is selected.</summary>
@@ -197,26 +197,34 @@ namespace ReflowLink.UI {
             page.Visible = false;
             _pages[key] = page;
             _pageHost.Controls.Add(page);
+            _header.Add(page);
         }
 
         private void ShowPage(string key) {
             if (!_pages.TryGetValue(key, out var page)) return;
             if (_nav.TryGetValue(key, out var nav) && !nav.Available) {
-                SetStatus(nav.Tag as string ?? "This page doesn't apply to the current setup.", StatusKind.Warning);
+                _state.SetStatus(nav.Tag as string ?? "This page doesn't apply to the current setup.", StatusKind.Warning);
                 return;
             }
             SuspendLayout();
             foreach (var kv in _pages) kv.Value.Visible = kv.Value == page;
             foreach (var kv in _nav) kv.Value.Selected = kv.Key == key;
-            _header.Title = page.Title;
-            _header.Subtitle = page.Subtitle;
+            _header.Show(page);
             _current = page;
             ResumeLayout();
             page.OnShown();
         }
 
-        private void SetStatus(string message, StatusKind kind) {
+        /// <summary>Settings, on the tab with the ports: what's needed when a connection is missing or failed.</summary>
+        private void ShowConnectionSettings() {
+            _settings.ShowConnections();
+            ShowPage("settings");
+        }
+
+        private void ShowStatus(string message, StatusKind kind) {
             _statusText.Text = message;
+            // A long path or error doesn't fit: the whole text is in the tooltip then.
+            _navTip.SetToolTip(_statusText, Theme.TextWidth(message, _statusText.Font) > _statusText.Width ? message : "");
             _statusText.ForeColor = kind == StatusKind.Normal ? Theme.TextDim : AppState.StatusColor(kind);
             _statusFade.Stop();
             _statusFade.Start();
@@ -226,16 +234,18 @@ namespace ReflowLink.UI {
 
         private void UpdateConnectionUi() {
             var set = _state.Settings;
-            _irBox.Show(_device, true, !_state.Busy, set.UseSimulator, set.PortName, set.BaudRate);
             var bed = set.Bed;
-            if (_state.SingleBed && !_bedDevice.IsConnected) _bedBox.ShowShared(_device.IsConnected);
-            else _bedBox.Show(_bedDevice, _state.DualBed, !_state.Busy, bed.UseSimulator, bed.PortName, bed.BaudRate);
+            _irLink.Show(_device, !_state.Busy, set.UseSimulator, set.PortName, set.BaudRate);
+            if (_state.SingleBed && !_bedDevice.IsConnected) _bedLink.ShowShared(_device);
+            else _bedLink.Show(_bedDevice, !_state.Busy, bed.UseSimulator, bed.PortName, bed.BaudRate);
+            _connections.SetShown(_bedLink, _state.BedEnabled || _bedDevice.IsConnected);
+            _connections.Height = _connections.HeightFor(_connections.Width);
         }
 
-        private async System.Threading.Tasks.Task ToggleConnection() {
+        private async Task ToggleConnection() {
             if (_device.IsConnected) {
                 if (_dashboard.IsProgramActive &&
-                    !DarkDialog.Confirm(this, "Disconnect while running?", "The controller keeps running the program on its own after you disconnect. Monitoring and recording will stop.", "Disconnect", "Cancel"))
+                    !DarkDialog.Confirm(this, "Disconnect while running?", $"{ProgramAfterwards("you disconnect", both: false)} Monitoring and recording will stop.{BedAfterwards}", "Disconnect", "Cancel"))
                     return;
                 if (_state.Ir.AutoTuneRunning &&
                     !DarkDialog.Confirm(this, "Disconnect during auto-tune?", AutoTuneWarning, "Disconnect", "Cancel", danger: true))
@@ -246,63 +256,83 @@ namespace ReflowLink.UI {
                     _state.BedSwitch.ResumeAfterSwitchOff();
                     return;
                 }
+                _state.LetGo();
                 _dashboard.Shutdown();
                 _device.Disconnect();
-                SetStatus("Top IR controller disconnected", StatusKind.Normal);
+                _state.SetStatus("Top IR controller disconnected", StatusKind.Normal);
                 return;
             }
             // Both controllers may share a port (multidrop), but not an address on it.
-            if (!_state.Settings.UseSimulator && _bedDevice.IsConnected && !_bedDevice.IsSimulator &&
-                string.Equals(_state.Settings.PortName, _state.Settings.Bed.PortName, StringComparison.OrdinalIgnoreCase) &&
-                _state.Settings.Address == _state.Settings.Bed.Address) {
+            if (!_state.Settings.UseSimulator && _bedDevice.IsConnectedAt(_state.Settings.PortName, _state.Settings.Address)) {
                 DarkDialog.Error(this, "Same port and address", $"The Bed Heat controller already uses address {_state.Settings.Address:00} on {_state.Settings.PortName}. Two PC410s on one port need different addresses; change the address under Top IR Connection in Settings.");
                 return;
             }
             try {
-                SetStatus(_state.Settings.UseSimulator ? "Starting simulator…" : $"Connecting to {_state.Settings.PortName}…", StatusKind.Normal);
+                _state.SetStatus(_state.Settings.UseSimulator ? "Starting simulator…" : $"Connecting to {_state.Settings.PortName}…", StatusKind.Normal);
                 await _device.ConnectAsync(_state.Settings.IrConnection());
                 _state.Settings.Save();
-                SetStatus($"Top IR connected to {_device.LinkName}", StatusKind.Success);
+                _state.SetStatus($"Top IR connected to {_device.LinkName}", StatusKind.Success);
             } catch (Exception ex) {
-                SetStatus("Top IR connection failed", StatusKind.Error);
+                _state.SetStatus("Top IR connection failed", StatusKind.Error);
                 int r = DarkDialog.Show(this, "Could not connect to the Top IR controller", ex.Message, DialogTone.Error, ["Open settings", "Close"], 1);
-                if (r == 0) ShowPage("settings");
+                if (r == 0) ShowConnectionSettings();
             }
         }
 
-        private async System.Threading.Tasks.Task ToggleBedConnection() {
+        private async Task ToggleBedConnection() {
             if (_bedDevice.IsConnected) {
                 if (_dashboard.IsProgramActive &&
                     !DarkDialog.Confirm(this, "Disconnect the bed controller while running?",
-                        "The bed controller keeps running its program on its own, but ReflowLink can no longer keep the two heaters in step or record the bed.",
+                        _state.Sync.BedStaysOnHold ? "The bed's program is on hold, and stays on hold after you disconnect: resume or stop it on the front panel."
+                            : "The bed controller keeps running its program on its own, but ReflowLink can no longer keep the two heaters in step or record the bed.",
                         "Disconnect", "Cancel"))
                     return;
                 if (_state.BedChannel.AutoTuneRunning &&
                     !DarkDialog.Confirm(this, "Disconnect during auto-tune?", AutoTuneWarning, "Disconnect", "Cancel", danger: true))
                     return;
+                _state.LetGo();
                 _bedDevice.Disconnect();
-                SetStatus("Bed heat controller disconnected", StatusKind.Normal);
+                _state.SetStatus("Bed heat controller disconnected", StatusKind.Normal);
                 return;
             }
             if (!_state.DualBed) return;
             var bed = _state.Settings.Bed;
             // Both controllers may share a port (multidrop), but not an address on it.
-            if (!bed.UseSimulator && _device.IsConnected && !_device.IsSimulator && string.Equals(bed.PortName, _state.Settings.PortName, StringComparison.OrdinalIgnoreCase) &&
-                bed.Address == _state.Settings.Address) {
+            if (!bed.UseSimulator && _device.IsConnectedAt(bed.PortName, bed.Address)) {
                 DarkDialog.Error(this, "Same port and address", $"The Top IR controller already uses address {bed.Address:00} on {bed.PortName}. Two PC410s on one port need different addresses; change the address under Bed Heat Connection in Settings.");
                 return;
             }
             try {
-                SetStatus(bed.UseSimulator ? "Starting bed simulator…" : $"Connecting to {bed.PortName}…", StatusKind.Normal);
+                _state.SetStatus(bed.UseSimulator ? "Starting bed simulator…" : $"Connecting to {bed.PortName}…", StatusKind.Normal);
                 await _bedDevice.ConnectAsync(bed.Connection());
                 _state.Settings.Save();
-                SetStatus($"Bed heat connected to {_bedDevice.LinkName}", StatusKind.Success);
+                _state.SetStatus($"Bed heat connected to {_bedDevice.LinkName}", StatusKind.Success);
             } catch (Exception ex) {
-                SetStatus("Bed heat connection failed", StatusKind.Error);
+                _state.SetStatus("Bed heat connection failed", StatusKind.Error);
                 int r = DarkDialog.Show(this, "Could not connect to the Bed Heat controller", ex.Message, DialogTone.Error, ["Open settings", "Close"], 1);
-                if (r == 0) ShowPage("settings");
+                if (r == 0) ShowConnectionSettings();
             }
         }
+
+        /// <summary>What becomes of a program that runs when the Top IR is disconnected, or ReflowLink closes.</summary>
+        /// <param name="both">The bed's own controller is left too.</param>
+        private string ProgramAfterwards(string when, bool both) {
+            var sync = _state.Sync;
+            if (sync.IrLeftOnHold)
+                return "The Top IR program is on hold, waiting for the bed, and can't be resumed from here while its controller isn't answering. "
+                    + "Resume or stop it on the front panel, or connect again and press Resume.";
+            bool ir = sync.IrStaysOnHold, bed = both && sync.BedStaysOnHold;
+            if (!ir && !bed) return $"The controller keeps running the program on its own after {when}.";
+            // Somebody can have put only one of them on hold: the other one doesn't stop heating.
+            var (what, other) = ir && both && _bedDevice.Program == ProgramState.Running ? ("The Top IR program", " The bed's program goes on.")
+                : bed && !ir && _device.Program == ProgramState.Running ? ("The bed's program", " The Top IR program goes on.")
+                : ("The program", "");
+            return $"{what} is on hold, and stays on hold after {when}: resume or stop it on the front panel.{other}";
+        }
+
+        // Not promised while the controller doesn't answer; if it can't be switched off, that's a question of its own.
+        private string BedAfterwards =>
+            _state.SingleBed && _device.State == LinkStatus.Connected ? " The bed is switched off (OUT2), since only ReflowLink regulates it." : "";
 
         /// <summary>Switches a single PC410's bed off (OUT2) with a wait window. False if that couldn't be confirmed.</summary>
         private bool SwitchBedOff(int timeoutMs = 4000) {
@@ -315,7 +345,7 @@ namespace ReflowLink.UI {
 
         /// <summary>Shows in the title bar (and the taskbar) whether a program is running.</summary>
         private void UpdateTitle() {
-            string title = _dashboard.IsProgramActive && (_device.IsConnected || _bedDevice.IsConnected) ? "ReflowLink · Running" : "ReflowLink";
+            string title = _dashboard.IsProgramActive && (_device.IsConnected || _bedDevice.IsConnected) ? "ReflowLink: running" : "ReflowLink";
             if (Text != title) Text = title;
         }
 
@@ -330,15 +360,16 @@ namespace ReflowLink.UI {
         // ==================================================================== window
 
         private void ApplySavedBounds(AppSettings s) {
-            var size = new Size(Math.Max(MinimumSize.Width, s.WindowWidth), Math.Max(MinimumSize.Height, s.WindowHeight));
-            var screen = Screen.FromPoint(new Point(s.WindowX == int.MinValue ? 0 : s.WindowX, s.WindowY == int.MinValue ? 0 : s.WindowY)).WorkingArea;
-            size.Width = Math.Min(size.Width, screen.Width);
-            size.Height = Math.Min(size.Height, screen.Height);
-            var loc = s.WindowX == int.MinValue
-                ? new Point(screen.X + (screen.Width - size.Width) / 2, screen.Y + (screen.Height - size.Height) / 2)
-                : new Point(s.WindowX, s.WindowY);
-            var rect = new Rectangle(loc, size);
-            if (!screen.IntersectsWith(rect)) rect.Location = new Point(screen.X + 40, screen.Y + 40);
+            // The size it starts with is meant for 100 % display scaling; one that was saved is already in this screen's pixels.
+            bool saved = s.WindowX != int.MinValue;
+            int width = saved ? s.WindowWidth : Theme.S(s.WindowWidth), height = saved ? s.WindowHeight : Theme.S(s.WindowHeight);
+            var screen = Screen.FromPoint(saved ? new Point(s.WindowX, s.WindowY) : Point.Empty).WorkingArea;
+            var size = new Size(Math.Min(screen.Width, Math.Max(MinimumSize.Width, width)), Math.Min(screen.Height, Math.Max(MinimumSize.Height, height)));
+            var centred = new Point(screen.X + (screen.Width - size.Width) / 2, screen.Y + (screen.Height - size.Height) / 2);
+            var rect = new Rectangle(saved ? new Point(s.WindowX, s.WindowY) : centred, size);
+            // Saved on a monitor that's gone, or almost: there must be enough of the title bar left to drag it back.
+            var title = Rectangle.Intersect(new Rectangle(rect.X, rect.Y, rect.Width, Theme.S(30)), screen);
+            if (title.Width < Theme.S(200) || title.Height < Theme.S(15)) rect.Location = centred;
             Bounds = rect;
             if (s.WindowMaximized) WindowState = FormWindowState.Maximized;
         }
@@ -358,7 +389,8 @@ namespace ReflowLink.UI {
             if (_state.Settings.StationChosen) return;
             // First run: ask which station the PC410 is in (sets units and temperature limit).
             string id = StationPickerDialog.Pick(this, StationCatalog.DefaultId);
-            _state.ChangeStation(id);
+            // Closed without an answer: asked again at the next start, rather than taking units that may be wrong.
+            if (id != null) _state.ChangeStation(id);
         }
 
         protected override void OnHandleCreated(EventArgs e) {
@@ -381,17 +413,28 @@ namespace ReflowLink.UI {
             } catch { }
         }
 
+        /// <summary>A key that's held down, repeating.</summary>
+        private static bool IsRepeat(Message m) => (m.LParam.ToInt64() & 0x40000000) != 0;
+
+        /// <summary>
+        /// F12 stops the program from any page, even while another operation is running and with one of ReflowLink's dialogs
+        /// open (they get the keys then, not this window).
+        /// </summary>
+        bool IMessageFilter.PreFilterMessage(ref Message m) {
+            const int keyDown = 0x100;
+            if (m.Msg != keyDown || (Keys)m.WParam.ToInt32() != Keys.F12) return false;
+            if (!IsRepeat(m)) _dashboard.StopFromShortcut();
+            return true;
+        }
+
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
-            // F12 stops the program from any page, even while another operation is running.
+            // Once per press: held down, F6 would go on holding and resuming.
             switch (keyData) {
-                case Keys.F12:
-                    _dashboard.StopFromShortcut();
-                    return true;
                 case Keys.F5 when _current == _dashboard:
-                    _dashboard.StartFromShortcut();
+                    if (!IsRepeat(msg)) _dashboard.StartFromShortcut();
                     return true;
                 case Keys.F6 when _current == _dashboard:
-                    _dashboard.HoldFromShortcut();
+                    if (!IsRepeat(msg)) _dashboard.HoldFromShortcut();
                     return true;
             }
             if (_current != null && (keyData & Keys.Control) != 0 && _current.HandleShortcut(keyData)) return true;
@@ -408,11 +451,10 @@ namespace ReflowLink.UI {
 
                 bool stop = false;
                 if (_dashboard.IsProgramActive && (_device.IsConnected || _bedDevice.IsConnected)) {
-                    string text = _state.SingleBed
-                        ? "The Top IR controller keeps running the program after ReflowLink closes. The bed is switched off (OUT2), since only ReflowLink regulates it."
-                        : "The controller keeps running the program after ReflowLink closes.";
-                    int r = DarkDialog.Show(this, "A program is running", text,
-                        DialogTone.Warning, ["Stop program and exit", "Exit, keep running", "Cancel"], 2);
+                    bool held = (_state.Sync.HeldByUser || _state.Sync.IrLeftOnHold)
+                        && _device.Program != ProgramState.Running && _bedDevice.Program != ProgramState.Running;
+                    int r = DarkDialog.Show(this, "A program is running", ProgramAfterwards("ReflowLink closes", both: true) + BedAfterwards,
+                        DialogTone.Warning, ["Stop program and exit", held ? "Exit, keep on hold" : "Exit, keep running", "Cancel"], 2);
                     if (r is 2 or < 0) { e.Cancel = true; return; }
                     stop = r == 0;
                 }
@@ -424,7 +466,7 @@ namespace ReflowLink.UI {
                 if (_state.Busy) FinishOperationBeforeExit();
                 if (stop && !TryStopBeforeExit()) {
                     int r2 = DarkDialog.Show(this, "Could not stop the program",
-                        "The controller did not confirm the stop command. The heater program may still be running — stop it on the station's front panel.",
+                        "The controller did not confirm the stop command. The heater program may still be running: stop it on the station's front panel.",
                         DialogTone.Error, ["Exit anyway", "Cancel"], 1, ButtonKind.Danger);
                     if (r2 != 0) { e.Cancel = true; return; }
                 }
@@ -438,11 +480,13 @@ namespace ReflowLink.UI {
                 // Windows shutting down or logging off: no questions, but still switch the bed off.
                 SwitchBedOff(2000);
             }
+            _state.LetGo(quiet: e.CloseReason != CloseReason.UserClosing);
             var s = _state.Settings;
             s.WindowMaximized = WindowState == FormWindowState.Maximized;
             var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             s.WindowX = b.X; s.WindowY = b.Y; s.WindowWidth = b.Width; s.WindowHeight = b.Height;
             s.Save();
+            Application.RemoveMessageFilter(this);
             _dashboard.Shutdown();
             _device.Dispose();
             _bedDevice.Dispose();
@@ -466,164 +510,148 @@ namespace ReflowLink.UI {
 
         /// <summary>
         /// Sends Stop to every connected controller and confirms they report idle. False if that couldn't be confirmed;
-        /// then the user hold stays on, so nothing is resumed automatically (as after a failed Stop on the Dashboard).
+        /// nothing is resumed by itself then (as after a failed Stop on the Dashboard).
         /// </summary>
         private bool TryStopBeforeExit() {
             _state.BeginStop();
-            _state.Sync.UserHold = true;
+            _state.Sync.Halt();
             if (_state.SingleBed) _state.BedSwitch.Stop();
-            var devices = new[] { _device, _bedDevice }.Where(d => d.IsConnected).ToList();
-            bool ok;
+            var connected = new[] { _state.Ir, _state.BedChannel }.Where(ch => ch.Device.IsConnected).ToList();
+            List<string> failed;
             try {
-                ok = BusyDialog.Run(this, "Stopping the program…", async () => {
-                    var results = await Task.WhenAll(devices.Select(StopAndConfirmAsync));
-                    return results.All(r => r);
-                });
-            } catch {
-                ok = false;
+                failed = BusyDialog.Run(this, "Stopping the program…", () => AppState.StopHeatingAsync(connected, 8000));
+            } catch (Exception ex) {
+                failed = [ex.Message];
             }
-            if (ok) _state.Sync.Halt();
-            AppLog.Write(ok ? "INFO" : "ERROR", ok ? "Program stopped before exit" : "Stop before exit not confirmed");
-            return ok;
+            if (failed.Count == 0) AppLog.Write("INFO", "Program stopped before exit");
+            else AppLog.Write("ERROR", "Stop before exit not confirmed. " + string.Join(" ", failed));
+            return failed.Count == 0;
         }
 
-        private static async Task<bool> StopAndConfirmAsync(DeviceService device) {
-            try {
-                var t = device.RunAsync(d => {
-                    d.Stop();
-                    return d.ReadState();
-                });
-                if (await Task.WhenAny(t, Task.Delay(8000)) != t) return false;
-                return await t == ProgramState.Idle;
-            } catch {
-                return false;
-            }
-        }
+        // ==================================================================== parts of the window
 
-        // ==================================================================== small painted parts
-
-        /// <summary>Sidebar block with a controller's link status and its Connect button.</summary>
+        /// <summary>A controller's connection in the sidebar: its state, what it's connected to, and its button.</summary>
         [System.ComponentModel.DesignerCategory("Code")]
-        private sealed class ConnectionBox : CardPanel {
-            private readonly ThemedLabel _caption, _name;
-            private readonly StatusPill _pill;
+        private sealed class ConnectionPanel : ThemedControl {
+            private Color _color = Theme.TextFaint;
+            private string _detail = "";
 
-            public ConnectionBox(string caption) {
-                Height = Theme.S(118);
-                BackColor = Theme.Surface;
-                Padding = Theme.Pad(12);
-                int w = Theme.S(236 - 24 - 24);
-                _caption = new ThemedLabel(caption.ToUpperInvariant(), Theme.SmallBold, Theme.TextFaint) {
-                    AutoSize = false,
-                    Location = new Point(Theme.S(12), Theme.S(9)),
-                    Size = new Size(w, Theme.S(16)),
-                };
-                _pill = new StatusPill { Location = new Point(Theme.S(12), Theme.S(29)) };
-                _name = new ThemedLabel("", Theme.Small, Theme.TextDim) {
-                    AutoSize = false,
-                    AutoEllipsis = true,
-                    Location = new Point(Theme.S(12), Theme.S(58)),
-                    Size = new Size(w, Theme.S(18)),
-                };
-                Button = new ModernButton("Connect", Glyph.Plug, ButtonKind.Primary) {
-                    AutoWidth = false,
-                    Location = new Point(Theme.S(12), Theme.S(118 - 10 - 32)),
-                    Size = new Size(w, Theme.S(32)),
-                };
-                Controls.AddRange([_caption, _pill, _name, Button]);
+            public ConnectionPanel(string name) {
+                Text = name;
+                Height = Theme.S(28) + Theme.Small.Height + Theme.S(1);
+                Button = new ModernButton("Connect", Glyph.None, ButtonKind.Primary) { Font = Theme.SmallBold, Height = Theme.S(26), AutoWidth = false };
+                Button.Width = Math.Max(Theme.TextWidth("Connecting…", Button.Font), Theme.TextWidth("Disconnect", Button.Font)) + Theme.S(18);
+                Controls.Add(Button);
             }
 
             public ModernButton Button { get; }
 
-            /// <summary>Single PC410: the bed has no connection of its own.</summary>
-            public void ShowShared(bool irConnected) {
-                _pill.Set("Via Top IR", irConnected ? Theme.Green : Theme.TextFaint, irConnected);
-                _name.Text = "IN2 + OUT2 on the Top IR PC410";
-                SetButton("Connect", Glyph.Plug, ButtonKind.Primary);
-                Button.Enabled = false;
+            protected override void OnResize(EventArgs e) { base.OnResize(e); Button?.Location = new Point(Width - Button.Width, 0); }
+
+            private void Set(Color color, string detail, string button = null, ButtonKind kind = ButtonKind.Primary, bool enabled = true) {
+                _color = color;
+                _detail = detail;
+                Button.Visible = button != null;
+                Button.Text = button ?? "";
+                Button.Kind = kind;
+                Button.Enabled = button != null && enabled;
+                Invalidate();
             }
 
-            public void Show(DeviceService device, bool enabled, bool idle, bool simulator, string port, int baud) {
-                var st = device.State;
-                if (!enabled && st == LinkStatus.Disconnected) {
-                    _pill.Set("Off", Theme.TextFaint);
-                    _name.Text = "Switch on in Settings";
-                    SetButton("Connect", Glyph.Plug, ButtonKind.Primary);
-                    Button.Enabled = false;
-                    return;
-                }
-                switch (st) {
+            /// <summary>Single PC410: the bed has no connection of its own.</summary>
+            public void ShowShared(DeviceService ir) => Set(ir.State switch {
+                LinkStatus.Connected => ir.IsSimulator ? Theme.Purple : Theme.Green,
+                LinkStatus.NoResponse => Theme.Red,
+                LinkStatus.Connecting => Theme.Yellow,
+                _ => Theme.TextDisabled,
+            }, ir.State == LinkStatus.NoResponse ? "Not answering" : "On the Top IR controller");
+
+            /// <param name="idle">No operation is running: connecting and disconnecting are possible.</param>
+            public void Show(DeviceService device, bool idle, bool simulator, string port, int baud) {
+                switch (device.State) {
                     case LinkStatus.Connected:
-                        _pill.Set(device.IsSimulator ? "Simulator" : "Online", device.IsSimulator ? Theme.Purple : Theme.Green, true);
-                        _name.Text = $"{device.LinkName}  ·  address {device.Address:00}";
-                        SetButton("Disconnect", Glyph.Unplug, ButtonKind.Secondary);
+                        Set(device.IsSimulator ? Theme.Purple : Theme.Green, device.IsSimulator ? device.LinkName : $"{device.LinkName}, address {device.Address:00}", "Disconnect", ButtonKind.Secondary, idle);
                         break;
                     case LinkStatus.NoResponse:
-                        _pill.Set("No response", Theme.Red, true);
-                        _name.Text = device.LinkName + "  ·  check cable and power";
-                        SetButton("Disconnect", Glyph.Unplug, ButtonKind.Secondary);
+                        Set(Theme.Red, "Not answering", "Disconnect", ButtonKind.Secondary, idle);
                         break;
                     case LinkStatus.Connecting:
-                        _pill.Set("Connecting…", Theme.Yellow, true);
-                        _name.Text = simulator ? "Simulator" : port;
-                        Button.Text = "Connecting…";
+                        Set(Theme.Yellow, simulator ? "Simulator" : port, "Connecting…", ButtonKind.Secondary, false);
                         break;
                     default:
-                        _pill.Set("Offline", Theme.TextFaint);
-                        _name.Text = simulator ? "Simulator selected" : string.IsNullOrEmpty(port) ? "No port selected" : $"{port}  ·  {baud} baud";
-                        SetButton("Connect", Glyph.Plug, ButtonKind.Primary);
+                        Set(Theme.TextDisabled, simulator ? "Simulator" : string.IsNullOrEmpty(port) ? "No port chosen" : $"{port}, {baud} baud", "Connect", ButtonKind.Primary, idle);
                         break;
                 }
-                Button.Enabled = st != LinkStatus.Connecting && idle;
             }
 
-            private void SetButton(string text, Glyph glyph, ButtonKind kind) {
-                Button.Text = text;
-                Button.Glyph = glyph;
-                Button.Kind = kind;
+            protected override void OnPaint(PaintEventArgs e) {
+                var g = e.Graphics;
+                Theme.HighQuality(g);
+                int row = Theme.S(26), dot = Theme.S(8), x = Theme.S(18);
+                using (var b = new SolidBrush(_color)) g.FillEllipse(b, 0.5f, (row - dot) / 2f, dot, dot);
+                TextRenderer.DrawText(g, Text, Theme.BodyBold, new Rectangle(x, 0, Width - x, row), Theme.Text, Theme.LeftMiddle);
+                TextRenderer.DrawText(g, _detail, Theme.Small, new Rectangle(x, Theme.S(28), Width - x, Theme.Small.Height), Theme.TextFaint, Theme.LeftMiddle);
             }
         }
 
         [System.ComponentModel.DesignerCategory("Code")]
-        private sealed class BrandPanel : Control {
+        private sealed class BrandPanel : ThemedControl {
             private string _subtitle = "";
-
-            public BrandPanel() {
-                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            }
 
             /// <summary>Second line under the product name (the selected station).</summary>
             public string Subtitle { get => _subtitle; set { _subtitle = value ?? ""; Invalidate(); } }
 
             protected override void OnPaint(PaintEventArgs e) {
                 var g = e.Graphics;
-                g.Clear(Theme.Sidebar);
-                int s = Theme.S(38);
-                int x = Theme.S(22), y = (Height - s) / 2 + Theme.S(4);
-                LogoPainter.Draw(g, new RectangleF(x, y, s, s));
-                TextRenderer.DrawText(g, "ReflowLink", Theme.Heading, new Point(x + s + Theme.S(12), y + Theme.S(1)), Theme.Text, TextFormatFlags.NoPadding);
-                var sub = new Rectangle(x + s + Theme.S(12), y + Theme.S(21), Width - x - s - Theme.S(20), Theme.Small.Height + 2);
-                TextRenderer.DrawText(g, _subtitle, Theme.Small, sub, Theme.TextFaint, Theme.LeftMiddle);
+                int s = Theme.S(32), x = Theme.S(16), tx = x + s + Theme.S(11), w = Width - tx - Theme.S(2);
+                LogoPainter.Draw(g, new RectangleF(x, (Height - s) / 2f, s, s));
+                int h = Theme.Heading.Height + Theme.Small.Height, y = (Height - h) / 2;
+                TextRenderer.DrawText(g, "ReflowLink", Theme.Heading, new Rectangle(tx, y, w, Theme.Heading.Height), Theme.Text, Theme.LeftMiddle);
+                TextRenderer.DrawText(g, _subtitle, Theme.Small, new Rectangle(tx, y + Theme.Heading.Height, w, Theme.Small.Height), Theme.TextFaint, Theme.LeftMiddle);
             }
         }
 
+        /// <summary>Title of the page with its main actions at the right.</summary>
         [System.ComponentModel.DesignerCategory("Code")]
-        private sealed class PageHeader : Control {
-            private string _title = "", _subtitle = "";
+        private sealed class PageHeader : ThemedControl {
+            private PageBase _page;
 
-            public PageHeader() {
-                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            public void Add(PageBase page) {
+                page.HeaderTools.Visible = false;
+                page.HeaderTools.AutoSize = false;
+                page.HeaderTools.Layout += (s, e) => PlaceTools();
+                page.SubtitleChanged += () => { if (page == _page) Invalidate(); };
+                Controls.Add(page.HeaderTools);
             }
 
-            public string Title { get => _title; set { _title = value; Invalidate(); } }
-            public string Subtitle { get => _subtitle; set { _subtitle = value; Invalidate(); } }
+            public void Show(PageBase page) {
+                _page = page;
+                PlaceTools();
+                foreach (Control c in Controls) c.Visible = c == page.HeaderTools;
+                Invalidate();
+            }
+
+            /// <summary>Puts the actions at the right end. Sized here from what's in them: hidden until now, they have no size of their own yet.</summary>
+            private void PlaceTools() {
+                if (_page?.HeaderTools is not FlowLayoutPanel tools || tools.Controls.Count == 0) return;
+                var items = tools.Controls.Cast<Control>().ToList();
+                var size = new Size(items.Sum(c => c.Width + c.Margin.Horizontal), items.Max(c => c.Height + c.Margin.Vertical));
+                var bounds = new Rectangle(new Point(Width - size.Width, (Height - size.Height) / 2), size);
+                if (tools.Bounds == bounds) return;
+                tools.Bounds = bounds;
+                Invalidate();
+            }
+
+            protected override void OnResize(EventArgs e) { base.OnResize(e); PlaceTools(); }
 
             protected override void OnPaint(PaintEventArgs e) {
+                if (_page == null) return;
                 var g = e.Graphics;
-                g.Clear(Theme.Window);
-                // NoPrefix: "&" is shown as is (Backup & Restore), not taken as a keyboard shortcut marker.
-                TextRenderer.DrawText(g, _title, Theme.Title, new Point(-Theme.S(1), 0), Theme.Text, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-                TextRenderer.DrawText(g, _subtitle, Theme.Body, new Point(0, Theme.Title.Height + Theme.S(2)), Theme.TextDim, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                int width = Width - (_page.HeaderTools.Controls.Count > 0 ? _page.HeaderTools.Width + Theme.S(12) : 0);
+                int titleH = Theme.Title.Height, subH = _page.Subtitle.Length > 0 ? Theme.Body.Height : 0;
+                int y = (Height - titleH - subH) / 2;
+                TextRenderer.DrawText(g, _page.Title, Theme.Title, new Rectangle(0, y, width, titleH), Theme.Text, Theme.LeftMiddle);
+                if (subH > 0) TextRenderer.DrawText(g, _page.Subtitle, Theme.Body, new Rectangle(0, y + titleH, width, subH), Theme.TextFaint, Theme.LeftMiddle);
             }
         }
     }

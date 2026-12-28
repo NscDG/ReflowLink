@@ -2,9 +2,11 @@
 // Copyright (c) 2026 Marius Sumutiu. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace ReflowLink.UI.Controls {
@@ -14,42 +16,140 @@ namespace ReflowLink.UI.Controls {
         protected ThemedControl() {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            // Only controls that do something with the keyboard take the focus (see ClickableControl).
+            SetStyle(ControlStyles.Selectable, false);
+            TabStop = false;
             ForeColor = Theme.Text;
             Font = Theme.Body;
         }
 
-        protected Color ParentBack {
-            get {
-                for (Control c = Parent; c != null; c = c.Parent)
-                    if (c.BackColor.A == 255) return c.BackColor;
-                return Theme.Window;
-            }
+        protected Color ParentBack => BackOf(Parent);
+
+        /// <summary>The first solid background colour from <paramref name="c"/> upwards.</summary>
+        internal static Color BackOf(Control c) {
+            for (; c != null; c = c.Parent)
+                if (c.BackColor.A == 255) return c.BackColor;
+            return Theme.Window;
         }
 
-        protected override void OnPaintBackground(PaintEventArgs e) {
-            e.Graphics.Clear(ParentBack);
-        }
+        protected override void OnPaintBackground(PaintEventArgs e) => e.Graphics.Clear(ParentBack);
 
         protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
         protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
     }
 
+    /// <summary>
+    /// Base for owner-drawn controls that are clicked: takes the focus like a normal Windows control, and handles hover,
+    /// press and the space bar.
+    /// </summary>
+    [System.ComponentModel.DesignerCategory("Code")]
+    public abstract class ClickableControl : ThemedControl {
+        private bool _spaceDown;
+        private int? _focusLeftAt;
+
+        protected ClickableControl() {
+            SetStyle(ControlStyles.Selectable | ControlStyles.StandardClick, true);
+            // Otherwise Windows turns every second click of a fast series into a double click, which nothing handles.
+            SetStyle(ControlStyles.StandardDoubleClick, false);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+        }
+
+        protected bool Hover { get; private set; }
+        protected bool Down { get; private set; }
+
+        /// <summary>
+        /// Windows Forms hands the focus of a control that gets disabled on to the next one. After a click on Start that would
+        /// be Stop, and the next press of the space bar would stop the program. The window itself keeps the focus instead,
+        /// and gives it back if the control can be used again within a moment.
+        /// </summary>
+        public new bool Enabled {
+            get => base.Enabled;
+            set {
+                var form = FindForm();
+                if (!value && base.Enabled && form != null && ContainsFocus) {
+                    form.ActiveControl = null;
+                    _focusLeftAt = Environment.TickCount;
+                }
+                base.Enabled = value;
+                if (!value || _focusLeftAt is not int left) return;
+                _focusLeftAt = null;
+                // Later than that something else has happened, a whole run for example: a key mustn't start the next one.
+                if (unchecked(Environment.TickCount - left) is >= 0 and < 3000 && form is { ActiveControl: null, ContainsFocus: true }) Focus();
+            }
+        }
+
+        /// <summary>Click is also raised for the right and middle button; those must not start or write anything.</summary>
+        protected override void OnClick(EventArgs e) {
+            if (e is MouseEventArgs m && m.Button != MouseButtons.Left) return;
+            base.OnClick(e);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); Hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Hover = Down = false; Invalidate(); }
+
+        protected override void OnMouseDown(MouseEventArgs e) {
+            if (e.Button == MouseButtons.Left) {
+                // Taking the focus also makes the field that had it apply its value. That can open a question, and the button
+                // has been let go of by the time it's answered.
+                Focus();
+                Down = (MouseButtons & MouseButtons.Left) != 0;
+                Invalidate();
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Down = false; Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); _spaceDown = false; Invalidate(); }
+
+        protected override void OnKeyDown(KeyEventArgs e) {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space && !e.Handled) _spaceDown = true;
+        }
+
+        /// <summary>
+        /// Space acts when it's released, but only if it was pressed here too: a dialog that opens while someone is typing
+        /// gets the release of that space, and must not take it as an answer.
+        /// </summary>
+        protected override void OnKeyUp(KeyEventArgs e) {
+            base.OnKeyUp(e);
+            if (e.KeyCode != Keys.Space || !_spaceDown) return;
+            _spaceDown = false;
+            e.Handled = true;
+            if (Enabled) OnClick(EventArgs.Empty);
+        }
+
+        protected override void OnEnabledChanged(EventArgs e) {
+            if (!Enabled) Hover = Down = _spaceDown = false;
+            base.OnEnabledChanged(e);
+        }
+
+        /// <summary>Outline of the control that has the keyboard focus (shown once the keyboard is used).</summary>
+        protected void PaintFocus(Graphics g, RectangleF r, float radius) {
+            if (!Focused || !ShowFocusCues) return;
+            using var p = Theme.Rounded(r, radius);
+            using var pen = new Pen(Theme.Text, Theme.Sf(1.5f));
+            g.DrawPath(pen, p);
+        }
+    }
+
     // =====================================================================================
 
-    public enum ButtonKind { Primary, Secondary, Danger, Success, Ghost }
+    public enum ButtonKind {
+        Primary, Secondary, Danger, Success, Ghost,
+        /// <summary>Red outline: a stop that's available but not what's expected next.</summary>
+        DangerQuiet,
+    }
 
     [System.ComponentModel.DesignerCategory("Code")]
-    public class ModernButton : ThemedControl, IButtonControl {
-        private bool _hover, _down;
+    public class ModernButton : ClickableControl, IButtonControl {
         private ButtonKind _kind = ButtonKind.Secondary;
         private Glyph _glyph;
 
         public ModernButton() {
-            SetStyle(ControlStyles.Selectable | ControlStyles.StandardClick, true);
-            Cursor = Cursors.Hand;
             Font = Theme.BodyBold;
-            Height = Theme.S(34);
-            TabStop = true;
+            Height = Theme.S(32);
         }
 
         public ModernButton(string text, Glyph glyph = Glyph.None, ButtonKind kind = ButtonKind.Secondary) : this() {
@@ -60,14 +160,12 @@ namespace ReflowLink.UI.Controls {
         }
 
         [DefaultValue(ButtonKind.Secondary)]
-        public ButtonKind Kind { get => _kind; set { _kind = value; Invalidate(); } }
+        public ButtonKind Kind { get => _kind; set { if (_kind == value) return; _kind = value; Invalidate(); } }
 
-        public Glyph Glyph { get => _glyph; set { _glyph = value; FitWidth(); Invalidate(); } }
+        public Glyph Glyph { get => _glyph; set { if (_glyph == value) return; _glyph = value; FitWidth(); Invalidate(); } }
 
         /// <summary>When true (default) the width follows the content.</summary>
         public bool AutoWidth { get; set; } = true;
-
-        public string ToolTipText { get; set; }
 
         public DialogResult DialogResult { get; set; }
         public void NotifyDefault(bool value) { }
@@ -76,48 +174,36 @@ namespace ReflowLink.UI.Controls {
         protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); FitWidth(); }
 
         public void FitWidth() {
-            if (!AutoWidth) return;
-            Width = GetPreferredSize(Size.Empty).Width;
+            if (AutoWidth) Width = GetPreferredSize(Size.Empty).Width;
         }
 
         public override Size GetPreferredSize(Size proposedSize) {
-            int pad = Theme.S(string.IsNullOrEmpty(Text) ? 9 : 14);
-            int icon = _glyph != Glyph.None ? Theme.S(16) : 0;
-            int gap = _glyph != Glyph.None && !string.IsNullOrEmpty(Text) ? Theme.S(8) : 0;
-            int tw = string.IsNullOrEmpty(Text) ? 0 : TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPadding).Width;
-            return new Size(pad * 2 + icon + gap + tw, Height);
-        }
-
-        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _down = false; Invalidate(); }
-        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { _down = true; Invalidate(); } }
-        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _down = false; Invalidate(); }
-        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
-        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
-
-        protected override void OnKeyUp(KeyEventArgs e) {
-            base.OnKeyUp(e);
-            if (e.KeyCode == Keys.Space) { PerformClick(); e.Handled = true; }
+            bool text = !string.IsNullOrEmpty(Text), icon = _glyph != Glyph.None;
+            int pad = Theme.S(text ? 13 : 8);
+            return new Size(pad * 2 + (icon ? Theme.S(16) : 0) + (icon && text ? Theme.S(8) : 0) + Theme.TextWidth(Text, Font), Height);
         }
 
         private void Colors(out Color bg, out Color fg, out Color border) {
             border = Color.Empty;
             if (!Enabled) {
-                bg = _kind == ButtonKind.Ghost ? Color.Transparent : Theme.Blend(Theme.Input, Theme.Surface, 0.4f);
-                fg = Theme.TextFaint;
+                bg = _kind == ButtonKind.Ghost ? Color.Transparent : Theme.Blend(Theme.Button, ParentBack, 0.6f);
+                fg = Theme.TextDisabled;
                 return;
             }
+            Color Solid(Color c) => Down ? Theme.Blend(c, Color.Black, 0.14f) : Hover ? Theme.Blend(c, Color.White, 0.14f) : c;
             switch (_kind) {
-                case ButtonKind.Primary:
-                    bg = _down ? Theme.AccentPressed : _hover ? Theme.AccentHover : Theme.Accent; fg = Theme.Window; break;
-                case ButtonKind.Success:
-                    bg = _down ? Theme.Blend(Theme.Green, Color.Black, 0.12f) : _hover ? Theme.Blend(Theme.Green, Color.White, 0.12f) : Theme.Green; fg = Theme.Window; break;
-                case ButtonKind.Danger:
-                    bg = _down ? Theme.Blend(Theme.Red, Color.Black, 0.12f) : _hover ? Theme.Blend(Theme.Red, Color.White, 0.12f) : Theme.Red; fg = Theme.Window; break;
+                case ButtonKind.Primary: bg = Solid(Theme.Accent); fg = Theme.Sidebar; break;
+                case ButtonKind.Success: bg = Solid(Theme.Green); fg = Theme.Sidebar; break;
+                case ButtonKind.Danger: bg = Solid(Theme.Red); fg = Theme.Sidebar; break;
+                case ButtonKind.DangerQuiet:
+                    bg = Down ? Theme.WithAlpha(Theme.Red, 60) : Hover ? Theme.WithAlpha(Theme.Red, 40) : Color.Transparent;
+                    fg = border = Theme.Red;
+                    break;
                 case ButtonKind.Ghost:
-                    bg = _down ? Theme.InputHover : _hover ? Theme.Input : Color.Transparent; fg = _hover ? Theme.Text : Theme.TextDim; break;
-                default:
-                    bg = _down ? Theme.Border : _hover ? Theme.InputHover : Theme.Input; fg = Theme.Text; border = Theme.Border; break;
+                    bg = Down ? Theme.ButtonPressed : Hover ? Theme.Button : Color.Transparent;
+                    fg = Hover ? Theme.Text : Theme.TextDim;
+                    break;
+                default: bg = Down ? Theme.ButtonPressed : Hover ? Theme.ButtonHover : Theme.Button; fg = Theme.Text; break;
             }
         }
 
@@ -126,30 +212,26 @@ namespace ReflowLink.UI.Controls {
             Theme.HighQuality(g);
             Colors(out var bg, out var fg, out var border);
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            float radius = Theme.Sf(7);
-            using (var p = Theme.Rounded(r, radius)) {
+            using (var p = Theme.Rounded(r, Theme.Radius)) {
                 if (bg.A > 0) using (var b = new SolidBrush(bg)) g.FillPath(b, p);
                 if (border != Color.Empty) using (var pen = new Pen(border)) g.DrawPath(pen, p);
-                if (Focused && ShowFocusCues)
-                    using (var pen = new Pen(Theme.WithAlpha(Theme.Accent, 200), Theme.Sf(1.5f))) g.DrawPath(pen, p);
             }
+            PaintFocus(g, r, Theme.Radius);
 
+            bool text = !string.IsNullOrEmpty(Text);
             int icon = _glyph != Glyph.None ? Theme.S(16) : 0;
-            int gap = icon > 0 && !string.IsNullOrEmpty(Text) ? Theme.S(8) : 0;
-            int tw = string.IsNullOrEmpty(Text) ? 0 : TextRenderer.MeasureText(g, Text, Font, Size.Empty, TextFormatFlags.NoPadding).Width;
-            int total = icon + gap + tw;
-            int x = (Width - total) / 2;
-            if (icon > 0)
-                IconPainter.Draw(g, _glyph, new RectangleF(x, (Height - icon) / 2f, icon, icon), fg);
-            if (tw > 0)
-                TextRenderer.DrawText(g, Text, Font, new Rectangle(x + icon + gap, 0, tw + 2, Height), fg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            int gap = icon > 0 && text ? Theme.S(8) : 0;
+            // Text that doesn't fit a fixed width is cut with an ellipsis rather than running over the edge.
+            int tw = Math.Min(Theme.TextWidth(Text, Font), Math.Max(0, Width - icon - gap - Theme.S(12)));
+            int x = (Width - icon - gap - tw) / 2;
+            if (icon > 0) IconPainter.Draw(g, _glyph, new RectangleF(x, (Height - icon) / 2f, icon, icon), fg);
+            if (text) TextRenderer.DrawText(g, Text, Font, new Rectangle(x + icon + gap, 0, tw + 1, Height), fg, Theme.LeftMiddle);
         }
     }
 
     // =====================================================================================
 
-    /// <summary>Rounded surface that hosts content.</summary>
+    /// <summary>Panel surface that hosts content.</summary>
     [System.ComponentModel.DesignerCategory("Code")]
     public class CardPanel : Panel {
         public CardPanel() {
@@ -159,86 +241,87 @@ namespace ReflowLink.UI.Controls {
             Padding = Theme.Pad(16);
         }
 
-        public bool ShowBorder { get; set; } = true;
-
-        // Windows scrolls by copying pixels; repaint so the rounded border does not smear.
+        // Windows scrolls by copying pixels; repaint so the rounded corners don't smear.
         protected override void OnScroll(ScrollEventArgs se) { base.OnScroll(se); Invalidate(true); }
         protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); if (AutoScroll) Invalidate(true); }
 
-        protected override void OnPaintBackground(PaintEventArgs e) {
-            var g = e.Graphics;
-            Color parent = Theme.Window;
-            for (Control c = Parent; c != null; c = c.Parent)
-                if (c.BackColor.A == 255) { parent = c.BackColor; break; }
-            g.Clear(parent);
+        protected override void OnPaintBackground(PaintEventArgs e) => PaintSurface(e.Graphics, this);
+
+        /// <summary>Fills a control with its own background colour, with rounded corners on its parent's background.</summary>
+        internal static void PaintSurface(Graphics g, Control c) {
+            g.Clear(ThemedControl.BackOf(c.Parent));
             Theme.HighQuality(g);
-            using var p = Theme.Rounded(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Theme.Sf(10));
-            using (var b = new SolidBrush(BackColor)) g.FillPath(b, p);
-            if (ShowBorder) using (var pen = new Pen(Theme.Border)) g.DrawPath(pen, p);
+            using var p = Theme.Rounded(new RectangleF(0, 0, c.Width - 0.5f, c.Height - 0.5f), Theme.Radius);
+            using var b = new SolidBrush(c.BackColor);
+            g.FillPath(b, p);
         }
     }
 
-    /// <summary>Title row for a card, with optional subtitle and right-aligned tools.</summary>
+    /// <summary>Title row of a panel, with an optional second line and tools at the right end.</summary>
     [System.ComponentModel.DesignerCategory("Code")]
     public class CardHeader : Panel {
-        private string _title = "", _subtitle = "";
+        private string _title, _subtitle;
 
         public CardHeader(string title, string subtitle = "") {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             _title = title;
             _subtitle = subtitle;
-            Dock = DockStyle.Top;
-            Height = Theme.S(subtitle.Length > 0 ? 50 : 40);
             Tools = new FlowLayoutPanel {
-                Dock = DockStyle.Right,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = false,
-                Padding = new Padding(0, 0, 0, Theme.S(6)),
+                Margin = Padding.Empty,
                 BackColor = Color.Transparent,
             };
+            Tools.SizeChanged += (s, e) => PlaceTools();
             Controls.Add(Tools);
+            Dock = DockStyle.Top;
+            BackColor = Color.Transparent;
+            Height = Theme.S(subtitle.Length > 0 ? 50 : 42);
         }
 
         public FlowLayoutPanel Tools { get; }
 
-        public string Title { get => _title; set { _title = value ?? ""; Invalidate(); } }
-        public string Subtitle { get => _subtitle; set { _subtitle = value ?? ""; Invalidate(); } }
+        public string Title { get => _title; set { if (_title == value) return; _title = value ?? ""; Invalidate(); } }
+        public string Subtitle { get => _subtitle; set { if (_subtitle == value) return; _subtitle = value ?? ""; Invalidate(); } }
 
-        protected override void OnParentChanged(EventArgs e) {
-            base.OnParentChanged(e);
-            if (Parent != null) BackColor = Parent.BackColor;
-        }
+        /// <summary>Colour of the second line, for a state worth noticing (a recording, unsaved changes).</summary>
+        public Color SubtitleColor { get => _subtitleColor; set { if (_subtitleColor == value) return; _subtitleColor = value; Invalidate(); } }
+        private Color _subtitleColor = Theme.TextFaint;
+
+        private void PlaceTools() => Tools.Location = new Point(Width - Tools.Width, 0);
+
+        protected override void OnResize(EventArgs e) { base.OnResize(e); PlaceTools(); }
+
+        protected override void OnPaintBackground(PaintEventArgs e) => e.Graphics.Clear(ThemedControl.BackOf(Parent));
 
         protected override void OnPaint(PaintEventArgs e) {
             var g = e.Graphics;
+            // The text gives way to the tools instead of running underneath them.
+            int width = Width - (Tools.Controls.Count > 0 ? Tools.Width + Theme.S(12) : 0);
             int titleH = Theme.Heading.Height;
-            int y = _subtitle.Length > 0 ? 0 : (Height - Theme.S(6) - titleH) / 2;
-            TextRenderer.DrawText(g, _title, Theme.Heading, new Rectangle(0, y, Width - Tools.Width, titleH + 2), Theme.Text, Theme.LeftMiddle);
+            int y = _subtitle.Length > 0 || Tools.Controls.Count == 0 ? 0 : (Theme.S(32) - titleH) / 2;
+            TextRenderer.DrawText(g, _title, Theme.Heading, new Rectangle(0, y, width, titleH), Theme.Text, Theme.LeftMiddle);
             if (_subtitle.Length > 0)
-                TextRenderer.DrawText(g, _subtitle, Theme.Small, new Rectangle(0, y + titleH + Theme.S(3), Width - Tools.Width, Theme.Small.Height + 2), Theme.TextDim, Theme.LeftMiddle);
+                TextRenderer.DrawText(g, _subtitle, Theme.Small, new Rectangle(0, y + titleH + Theme.S(1), width, Theme.Small.Height), _subtitleColor, Theme.LeftMiddle);
         }
     }
 
     // =====================================================================================
 
     [System.ComponentModel.DesignerCategory("Code")]
-    public class NavButton : ThemedControl {
-        private bool _hover, _selected;
+    public class NavButton : ClickableControl {
+        private bool _selected, _available = true;
 
         public NavButton(string text, Glyph glyph) {
             Text = text;
             Glyph = glyph;
-            Height = Theme.S(42);
-            Cursor = Cursors.Hand;
+            Height = Theme.S(33);
             Font = Theme.Body;
         }
 
         public Glyph Glyph { get; }
-        public bool Selected { get => _selected; set { _selected = value; Invalidate(); } }
-
-        private bool _available = true;
+        public bool Selected { get => _selected; set { if (_selected == value) return; _selected = value; Invalidate(); } }
 
         /// <summary>
         /// False when the page doesn't apply to the current setup: drawn faded, but still clickable (and showing a
@@ -254,56 +337,56 @@ namespace ReflowLink.UI.Controls {
             }
         }
 
-        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
+        protected override void OnKeyDown(KeyEventArgs e) {
+            base.OnKeyDown(e);
+            if (e.KeyCode != Keys.Enter) return;
+            e.Handled = true;
+            OnClick(EventArgs.Empty);
+        }
 
         protected override void OnPaint(PaintEventArgs e) {
             var g = e.Graphics;
             Theme.HighQuality(g);
-            var r = new RectangleF(Theme.S(10), 1, Width - Theme.S(20), Height - 2);
-            bool hover = _hover && _available;
+            var r = new RectangleF(Theme.S(8), 0.5f, Width - Theme.S(16), Height - 1.5f);
+            bool hover = Hover && _available;
             if (_selected || hover)
-                using (var p = Theme.Rounded(r, Theme.Sf(8)))
-                using (var b = new SolidBrush(_selected ? Theme.SurfaceRaised : Theme.Surface))
+                using (var p = Theme.Rounded(r, Theme.Radius))
+                using (var b = new SolidBrush(_selected ? Theme.Surface : Theme.Window))
                     g.FillPath(b, p);
             if (_selected)
-                using (var p = Theme.Rounded(new RectangleF(r.X, r.Y + r.Height * 0.28f, Theme.Sf(3), r.Height * 0.44f), Theme.Sf(1.5f)))
                 using (var b = new SolidBrush(Theme.Accent))
-                    g.FillPath(b, p);
-            var fg = !_available ? Theme.TextFaint : _selected ? Theme.Text : hover ? Theme.Text : Theme.TextDim;
-            int icon = Theme.S(18);
-            IconPainter.Draw(g, Glyph, new RectangleF(r.X + Theme.S(14), (Height - icon) / 2f, icon, icon), _selected ? Theme.Accent : fg);
-            TextRenderer.DrawText(g, Text, _selected ? Theme.BodyBold : Theme.Body,
-                new Rectangle((int)r.X + Theme.S(44), 0, (int)r.Width - Theme.S(48), Height), fg, Theme.LeftMiddle);
+                    g.FillRectangle(b, 0, Theme.S(7), Theme.S(3), Height - Theme.S(14));
+            PaintFocus(g, r, Theme.Radius);
+            var fg = !_available ? Theme.TextDisabled : _selected || hover ? Theme.Text : Theme.TextDim;
+            int icon = Theme.S(17);
+            IconPainter.Draw(g, Glyph, new RectangleF(r.X + Theme.S(12), (Height - icon) / 2f, icon, icon), _selected ? Theme.Accent : fg);
+            int x = (int)r.X + Theme.S(40);
+            TextRenderer.DrawText(g, Text, _selected ? Theme.BodyBold : Theme.Body, new Rectangle(x, 0, (int)r.Right - x - Theme.S(4), Height), fg, Theme.LeftMiddle);
         }
     }
 
-    /// <summary>Small caption above a group of sidebar items ("TOP IR", "BED HEAT").</summary>
+    /// <summary>Small caption above a group of sidebar items (Top IR, Bed Heat).</summary>
     [System.ComponentModel.DesignerCategory("Code")]
     public class NavHeader : ThemedControl {
         public NavHeader(string text) {
-            Text = text.ToUpperInvariant();
-            Height = Theme.S(30);
+            Text = text;
+            Height = Theme.S(27);
         }
 
-        protected override void OnPaint(PaintEventArgs e) {
-            TextRenderer.DrawText(e.Graphics, Text, Theme.SmallBold, new Rectangle(Theme.S(24), Theme.S(10), Width - Theme.S(30), Height - Theme.S(12)),
-                Theme.TextFaint, Theme.LeftMiddle);
-        }
+        protected override void OnPaint(PaintEventArgs e) =>
+            TextRenderer.DrawText(e.Graphics, Text, Theme.Small, new Rectangle(Theme.S(20), Theme.S(8), Width - Theme.S(28), Height - Theme.S(9)), Theme.TextFaint, Theme.LeftMiddle);
     }
 
     // =====================================================================================
 
     [System.ComponentModel.DesignerCategory("Code")]
-    public class ToggleSwitch : ThemedControl {
-        private bool _checked, _hover;
+    public class ToggleSwitch : ClickableControl {
+        private bool _checked;
+        private Color _onColor = Theme.Accent;
 
         public ToggleSwitch(string text = "") {
-            SetStyle(ControlStyles.Selectable, true);
             Text = text;
-            Cursor = Cursors.Hand;
-            Height = Theme.S(28);
-            TabStop = true;
+            Height = Theme.S(26);
             FitWidth();
         }
 
@@ -314,201 +397,123 @@ namespace ReflowLink.UI.Controls {
             set { if (_checked == value) return; _checked = value; Invalidate(); CheckedChanged?.Invoke(this, EventArgs.Empty); }
         }
 
+        /// <summary>Colour when switched on.</summary>
+        public Color OnColor { get => _onColor; set { _onColor = value; Invalidate(); } }
+
+        private static int TrackWidth => Theme.S(32);
+
         protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); FitWidth(); }
 
-        private void FitWidth() {
-            int tw = string.IsNullOrEmpty(Text) ? 0 : TextRenderer.MeasureText(Text, Font).Width + Theme.S(6);
-            Width = Theme.S(40) + tw;
-        }
+        private void FitWidth() => Width = TrackWidth + Theme.S(2) + (string.IsNullOrEmpty(Text) ? 0 : Theme.S(8) + Theme.TextWidth(Text, Font) + 1);
 
-        protected override void OnClick(EventArgs e) { base.OnClick(e); if (Enabled) Checked = !Checked; Focus(); }
-        protected override void OnKeyUp(KeyEventArgs e) { base.OnKeyUp(e); if (e.KeyCode == Keys.Space) Checked = !Checked; }
-        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
-        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
-        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnClick(EventArgs e) {
+            if (e is MouseEventArgs m && m.Button != MouseButtons.Left) return;
+            Checked = !Checked;
+            base.OnClick(e);
+        }
 
         protected override void OnPaint(PaintEventArgs e) {
             var g = e.Graphics;
             Theme.HighQuality(g);
-            float tw = Theme.Sf(36), th = Theme.Sf(20);
+            float tw = TrackWidth, th = Theme.Sf(18);
             var track = new RectangleF(0.5f, (Height - th) / 2f, tw, th);
-            Color trackColor = !Enabled ? (_checked ? Theme.Blend(Theme.Accent, Theme.Surface, 0.45f) : Theme.Input) : _checked ? (_hover ? Theme.AccentHover : Theme.Accent) : (_hover ? Theme.BorderStrong : Theme.Border);
+            Color fill = _checked ? (Hover ? Theme.Blend(_onColor, Color.White, 0.14f) : _onColor) : Hover ? Theme.InputHover : Theme.Input;
+            if (!Enabled) fill = Theme.Blend(fill, ParentBack, 0.65f);
             using (var p = Theme.Rounded(track, th / 2)) {
-                using (var b = new SolidBrush(trackColor)) g.FillPath(b, p);
-                if (Focused && ShowFocusCues) using (var pen = new Pen(Theme.TextDim)) g.DrawPath(pen, p);
+                using (var b = new SolidBrush(fill)) g.FillPath(b, p);
+                if (!_checked) using (var pen = new Pen(Enabled ? Theme.BorderStrong : Theme.Border)) g.DrawPath(pen, p);
             }
-            float k = th - Theme.Sf(6);
-            float kx = _checked ? track.Right - k - Theme.Sf(3) : track.X + Theme.Sf(3);
-            using (var b = new SolidBrush(!Enabled ? (_checked ? Theme.Blend(Theme.Window, Theme.Surface, 0.3f) : Theme.TextFaint) : _checked ? Theme.Window : Theme.Text))
-                g.FillEllipse(b, kx, track.Y + Theme.Sf(3), k, k);
-            if (!string.IsNullOrEmpty(Text))
-                TextRenderer.DrawText(g, Text, Font, new Rectangle(Theme.S(46), 0, Width - Theme.S(46), Height), Enabled ? Theme.Text : Theme.TextFaint, Theme.LeftMiddle);
+            PaintFocus(g, track, th / 2);
+            float inset = Theme.Sf(3), k = th - inset * 2;
+            float kx = _checked ? track.Right - k - inset : track.X + inset;
+            var knob = _checked ? (Enabled ? Theme.Sidebar : Theme.Blend(Theme.Sidebar, ParentBack, 0.4f)) : Enabled ? Theme.TextDim : Theme.TextDisabled;
+            using (var b = new SolidBrush(knob)) g.FillEllipse(b, kx, track.Y + inset, k, k);
+            if (!string.IsNullOrEmpty(Text)) {
+                int x = TrackWidth + Theme.S(10);
+                TextRenderer.DrawText(g, Text, Font, new Rectangle(x, 0, Width - x, Height), Enabled ? Theme.Text : Theme.TextDisabled, Theme.LeftMiddle);
+            }
         }
     }
 
     // =====================================================================================
 
+    /// <summary>A row of choices where one is selected, for switching between views (arrow keys move the selection).</summary>
     [System.ComponentModel.DesignerCategory("Code")]
-    public class StatusPill : ThemedControl {
-        private Color _color = Theme.TextFaint;
-        private bool _pulse;
-        private float _phase;
-        private readonly Timer _timer;
+    public class SegmentedControl : ClickableControl {
+        private readonly string[] _items;
+        private readonly int[] _edges = [];
+        private int _index, _hoverItem = -1;
 
-        public StatusPill() {
-            Height = Theme.S(26);
-            Font = Theme.SmallBold;
-            _timer = new Timer { Interval = 60 };
-            _timer.Tick += (s, e) => { _phase += 0.12f; Invalidate(); };
+        public SegmentedControl(params string[] items) {
+            _items = items;
+            Font = Theme.BodyBold;
+            Height = Theme.S(32);
+            int x = 0;
+            _edges = [0, .. items.Select(i => x += Theme.TextWidth(i, Font) + Theme.S(26))];
+            Width = x + Theme.S(4);
         }
 
-        public Color DotColor { get => _color; set { _color = value; Invalidate(); } }
+        public event EventHandler SelectedIndexChanged;
 
-        public bool Pulse {
-            get => _pulse;
-            set { _pulse = value; if (value) _timer.Start(); else { _timer.Stop(); _phase = 0; } Invalidate(); }
-        }
-
-        public void Set(string text, Color color, bool pulse = false) {
-            Text = text;
-            DotColor = color;
-            Pulse = pulse;
-            Width = TextRenderer.MeasureText(text, Font).Width + Theme.S(32);
-        }
-
-        protected override void OnPaint(PaintEventArgs e) {
-            var g = e.Graphics;
-            Theme.HighQuality(g);
-            using (var p = Theme.Rounded(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), (Height - 1) / 2f))
-            using (var b = new SolidBrush(Theme.WithAlpha(_color, 34)))
-                g.FillPath(b, p);
-            float d = Theme.Sf(8);
-            float cx = Theme.Sf(12), cy = Height / 2f;
-            if (_pulse) {
-                float t = (float)((Math.Sin(_phase) + 1) / 2);
-                float halo = d + Theme.Sf(6) * t;
-                using var b = new SolidBrush(Theme.WithAlpha(_color, (int)(90 * (1 - t))));
-                g.FillEllipse(b, cx - halo / 2, cy - halo / 2, halo, halo);
+        public int SelectedIndex {
+            get => _index;
+            set {
+                int v = Math.Max(0, Math.Min(_items.Length - 1, value));
+                if (v == _index) return;
+                _index = v;
+                Invalidate();
+                SelectedIndexChanged?.Invoke(this, EventArgs.Empty);
             }
-            using (var b = new SolidBrush(_color)) g.FillEllipse(b, cx - d / 2, cy - d / 2, d, d);
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(Theme.S(22), 0, Width - Theme.S(24), Height), Theme.Text, Theme.LeftMiddle);
         }
 
-        protected override void Dispose(bool disposing) {
-            if (disposing) _timer.Dispose();
-            base.Dispose(disposing);
-        }
-    }
-
-    // =====================================================================================
-
-    /// <summary>Large numeric read-out tile.</summary>
-    [System.ComponentModel.DesignerCategory("Code")]
-    public class StatCard : ThemedControl {
-        private string _caption = "", _value = "—", _unit = "", _detail = "";
-        private Color _accent = Theme.Accent;
-        private double? _bar;
-
-        public StatCard(string caption, string unit, Color accent) {
-            _caption = caption;
-            _unit = unit;
-            _accent = accent;
-            Height = Theme.S(118);
+        private int ItemAt(int x) {
+            for (int i = 0; i < _items.Length; i++)
+                if (x >= _edges[i] + Theme.S(2) && x < _edges[i + 1] + Theme.S(2)) return i;
+            return -1;
         }
 
-        public string Caption { get => _caption; set { _caption = value; Invalidate(); } }
-        public string Value { get => _value; set { if (_value == value) return; _value = value; Invalidate(); } }
-        public string Unit { get => _unit; set { _unit = value; Invalidate(); } }
-        public string Detail { get => _detail; set { if (_detail == value) return; _detail = value; Invalidate(); } }
-        public Color Accent { get => _accent; set { _accent = value; Invalidate(); } }
-        /// <summary>Optional 0..1 bar under the value (e.g. output power).</summary>
-        public double? Bar { get => _bar; set { _bar = value; Invalidate(); } }
+        protected override void OnMouseMove(MouseEventArgs e) {
+            base.OnMouseMove(e);
+            int i = ItemAt(e.X);
+            if (i == _hoverItem) return;
+            _hoverItem = i;
+            Invalidate();
+        }
 
-        // ---- split view: two read-outs side by side (top IR | bed heat)
-        private bool _split;
-        private string _label1 = "Top IR", _label2 = "Bed heat", _value2 = "—", _detail2 = "";
-        private Color _accent2 = Theme.Green;
-        private double? _bar2;
+        protected override void OnMouseLeave(EventArgs e) { _hoverItem = -1; base.OnMouseLeave(e); }
 
-        /// <summary>Shows two read-outs side by side, labelled <see cref="Label1"/> and <see cref="Label2"/>.</summary>
-        public bool Split { get => _split; set { if (_split == value) return; _split = value; Invalidate(); } }
-        public string Label1 { get => _label1; set { _label1 = value; Invalidate(); } }
-        public string Label2 { get => _label2; set { _label2 = value; Invalidate(); } }
-        public string Value2 { get => _value2; set { if (_value2 == value) return; _value2 = value; Invalidate(); } }
-        public string Detail2 { get => _detail2; set { if (_detail2 == value) return; _detail2 = value; Invalidate(); } }
-        public Color Accent2 { get => _accent2; set { _accent2 = value; Invalidate(); } }
-        public double? Bar2 { get => _bar2; set { _bar2 = value; Invalidate(); } }
+        protected override void OnMouseDown(MouseEventArgs e) {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left && ItemAt(e.X) is >= 0 and var i) SelectedIndex = i;
+        }
+
+        protected override bool IsInputKey(Keys keyData) => keyData is Keys.Left or Keys.Right || base.IsInputKey(keyData);
+
+        protected override void OnKeyDown(KeyEventArgs e) {
+            base.OnKeyDown(e);
+            if (e.KeyCode is not (Keys.Left or Keys.Right)) return;
+            SelectedIndex += e.KeyCode == Keys.Right ? 1 : -1;
+            e.Handled = true;
+        }
 
         protected override void OnPaint(PaintEventArgs e) {
             var g = e.Graphics;
             Theme.HighQuality(g);
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (var p = Theme.Rounded(r, Theme.Sf(10))) {
-                using (var b = new SolidBrush(Theme.Surface)) g.FillPath(b, p);
-                using var pen = new Pen(Theme.Border); g.DrawPath(pen, p);
+            using (var p = Theme.Rounded(r, Theme.Radius))
+            using (var b = new SolidBrush(Theme.Input))
+                g.FillPath(b, p);
+            int pad = Theme.S(2);
+            for (int i = 0; i < _items.Length; i++) {
+                var item = new Rectangle(_edges[i] + pad, pad, _edges[i + 1] - _edges[i], Height - pad * 2 - 1);
+                if (i == _index)
+                    using (var p = Theme.Rounded(item, Theme.Sf(3)))
+                    using (var b = new SolidBrush(Theme.Button))
+                        g.FillPath(b, p);
+                var fg = !Enabled ? Theme.TextDisabled : i == _index || i == _hoverItem ? Theme.Text : Theme.TextFaint;
+                TextRenderer.DrawText(g, _items[i], Font, item, fg, Theme.CenterMiddle);
             }
-            if (_split) {
-                PaintSplit(g);
-                return;
-            }
-            int pad = Theme.S(16);
-            float dot = Theme.Sf(8);
-            using (var b = new SolidBrush(_accent)) g.FillEllipse(b, pad, pad + Theme.S(4), dot, dot);
-            TextRenderer.DrawText(g, _caption.ToUpperInvariant(), Theme.SmallBold, new Rectangle(pad + Theme.S(14), pad - 1, Width - pad * 2, Theme.S(18)), Theme.TextDim, Theme.LeftMiddle);
-
-            int vy = pad + Theme.S(22);
-            var vs = TextRenderer.MeasureText(g, _value, Theme.Big, Size.Empty, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, _value, Theme.Big, new Point(pad - Theme.S(2), vy), Theme.Text, TextFormatFlags.NoPadding);
-            if (!string.IsNullOrEmpty(_unit)) {
-                int uy = vy + vs.Height - Theme.Heading.Height - Theme.S(4);
-                TextRenderer.DrawText(g, _unit, Theme.Heading, new Point(pad + vs.Width + Theme.S(4), uy), Theme.TextDim, TextFormatFlags.NoPadding);
-            }
-
-            int by = Height - pad - Theme.S(16);
-            if (_bar.HasValue) {
-                var track = new RectangleF(pad, by - Theme.S(8), Width - pad * 2, Theme.Sf(5));
-                using (var p = Theme.Rounded(track, track.Height / 2)) using (var b = new SolidBrush(Theme.Input)) g.FillPath(b, p);
-                float w = (float)(Math.Max(0, Math.Min(1, _bar.Value)) * track.Width);
-                if (w > 1)
-                    using (var p = Theme.Rounded(new RectangleF(track.X, track.Y, Math.Max(w, track.Height), track.Height), track.Height / 2))
-                    using (var b = new SolidBrush(_accent)) g.FillPath(b, p);
-                by += Theme.S(3);
-            }
-            if (!string.IsNullOrEmpty(_detail))
-                TextRenderer.DrawText(g, _detail, Theme.Small, new Rectangle(pad, by, Width - pad * 2, Theme.S(18)), Theme.TextDim, Theme.LeftMiddle);
-        }
-
-        private void PaintSplit(Graphics g) {
-            int pad = Theme.S(14);
-            TextRenderer.DrawText(g, _caption.ToUpperInvariant(), Theme.SmallBold, new Rectangle(pad, pad - 2, Width - pad * 2, Theme.S(18)), Theme.TextDim, Theme.LeftMiddle);
-            int half = Width / 2;
-            using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, half, pad + Theme.S(22), half, Height - pad);
-            PaintHalf(g, new Rectangle(pad, pad + Theme.S(20), half - pad - Theme.S(8), Height - pad * 2 - Theme.S(20)), _label1, _value, _detail, _accent, _bar);
-            PaintHalf(g, new Rectangle(half + Theme.S(10), pad + Theme.S(20), Width - half - pad - Theme.S(10), Height - pad * 2 - Theme.S(20)), _label2, _value2, _detail2, _accent2, _bar2);
-        }
-
-        private void PaintHalf(Graphics g, Rectangle area, string label, string value, string detail, Color accent, double? bar) {
-            float dot = Theme.Sf(7);
-            using (var b = new SolidBrush(accent)) g.FillEllipse(b, area.X, area.Y + Theme.S(5), dot, dot);
-            TextRenderer.DrawText(g, label, Theme.Small, new Rectangle(area.X + Theme.S(12), area.Y, area.Width - Theme.S(12), Theme.S(18)), Theme.TextDim, Theme.LeftMiddle);
-            int vy = area.Y + Theme.S(18);
-            var vs = TextRenderer.MeasureText(g, value, Theme.Medium, Size.Empty, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, value, Theme.Medium, new Point(area.X - Theme.S(1), vy), Theme.Text, TextFormatFlags.NoPadding);
-            if (!string.IsNullOrEmpty(_unit) && vs.Width + Theme.S(24) < area.Width)
-                TextRenderer.DrawText(g, _unit, Theme.Body, new Point(area.X + vs.Width + Theme.S(3), vy + vs.Height - Theme.Body.Height - Theme.S(2)), Theme.TextDim, TextFormatFlags.NoPadding);
-            int by = area.Bottom - Theme.S(16);
-            if (bar.HasValue) {
-                var track = new RectangleF(area.X, by - Theme.S(7), area.Width, Theme.Sf(4));
-                using (var p = Theme.Rounded(track, track.Height / 2)) using (var b = new SolidBrush(Theme.Input)) g.FillPath(b, p);
-                float w = (float)(Math.Max(0, Math.Min(1, bar.Value)) * track.Width);
-                if (w > 1)
-                    using (var p = Theme.Rounded(new RectangleF(track.X, track.Y, Math.Max(w, track.Height), track.Height), track.Height / 2))
-                    using (var b = new SolidBrush(accent)) g.FillPath(b, p);
-                by += Theme.S(2);
-            }
-            if (!string.IsNullOrEmpty(detail))
-                TextRenderer.DrawText(g, detail, Theme.Small, new Rectangle(area.X, by, area.Width, Theme.S(18)), Theme.TextDim, Theme.LeftMiddle);
+            PaintFocus(g, r, Theme.Radius);
         }
     }
 
@@ -530,22 +535,16 @@ namespace ReflowLink.UI.Controls {
 
         public bool Indeterminate {
             get => _indeterminate;
-            set { _indeterminate = value; if (value) _timer.Start(); else _timer.Stop(); Invalidate(); }
+            set { if (_indeterminate == value) return; _indeterminate = value; _timer.Enabled = value; Invalidate(); }
         }
 
         protected override void OnPaint(PaintEventArgs e) {
             var g = e.Graphics;
-            Theme.HighQuality(g);
-            var r = new RectangleF(0, 0, Width, Height);
-            using (var p = Theme.Rounded(r, Height / 2f)) using (var b = new SolidBrush(Theme.Input)) g.FillPath(b, p);
-            RectangleF fill;
-            if (_indeterminate) {
-                float w = Width * 0.3f;
-                float x = (_phase - 0.3f) * Width;
-                fill = RectangleF.Intersect(new RectangleF(x, 0, w, Height), r);
-            } else fill = new RectangleF(0, 0, (float)(Width * _value), Height);
-            if (fill.Width > 1)
-                using (var p = Theme.Rounded(fill, Height / 2f)) using (var b = new SolidBrush(Theme.Accent)) g.FillPath(b, p);
+            using (var b = new SolidBrush(Theme.Button)) g.FillRectangle(b, 0, 0, Width, Height);
+            var fill = _indeterminate
+                ? RectangleF.Intersect(new RectangleF((_phase - 0.3f) * Width, 0, Width * 0.3f, Height), new RectangleF(0, 0, Width, Height))
+                : new RectangleF(0, 0, (float)(Width * _value), Height);
+            using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, fill);
         }
 
         protected override void Dispose(bool disposing) {
@@ -556,9 +555,12 @@ namespace ReflowLink.UI.Controls {
 
     // =====================================================================================
 
-    /// <summary>Plain themed text label with optional wrapping.</summary>
+    /// <summary>
+    /// Text label. Without <see cref="Control.AutoSize"/> it wraps inside its bounds (or cuts with an ellipsis when
+    /// <see cref="Label.AutoEllipsis"/> is on); with it, it wraps at <see cref="Control.MaximumSize"/>.
+    /// </summary>
     [System.ComponentModel.DesignerCategory("Code")]
-    public class ThemedLabel : Label {
+    public class ThemedLabel : Label, IHeightForWidth {
         public ThemedLabel(string text, Font font = null, Color? color = null) {
             Text = text;
             Font = font ?? Theme.Body;
@@ -566,24 +568,57 @@ namespace ReflowLink.UI.Controls {
             BackColor = Color.Transparent;
             AutoSize = true;
             UseMnemonic = false;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        public int HeightFor(int width) => string.IsNullOrEmpty(Text) ? 0 : Theme.TextHeight(Text, Font, width - Padding.Horizontal) + Padding.Vertical;
+
+        /// <summary>A longer or shorter text makes the containers around it move everything below it.</summary>
+        protected override void OnTextChanged(EventArgs e) {
+            int height = Height;
+            base.OnTextChanged(e);
+            if (Parent is LayoutPanel && (AutoSize || HeightFor(Width) != height)) LayoutPanel.Relayout(Parent);
+        }
+
+        public override Size GetPreferredSize(Size proposedSize) {
+            int max = MaximumSize.Width > 0 ? MaximumSize.Width - Padding.Horizontal : int.MaxValue;
+            var size = string.IsNullOrEmpty(Text)
+                ? new Size(0, Font.Height)
+                : TextRenderer.MeasureText(Text, Font, new Size(max, int.MaxValue), Theme.Wrapped);
+            return new Size(size.Width + Padding.Horizontal + 1, size.Height + Padding.Vertical);
+        }
+
+        protected override void OnPaint(PaintEventArgs e) {
+            // Drawn here so it lines up with everything else, and because Windows draws a disabled label in its own light
+            // grey, which on a dark background stands out more than the enabled text around it.
+            var r = new Rectangle(Padding.Left, Padding.Top, Width - Padding.Horizontal, Height - Padding.Vertical);
+            var flags = AutoEllipsis ? Theme.LeftMiddle & ~(TextFormatFlags.VerticalCenter | TextFormatFlags.Left) : Theme.Wrapped;
+            flags |= TextAlign switch {
+                ContentAlignment.TopRight or ContentAlignment.MiddleRight or ContentAlignment.BottomRight => TextFormatFlags.Right,
+                ContentAlignment.TopCenter or ContentAlignment.MiddleCenter or ContentAlignment.BottomCenter => TextFormatFlags.HorizontalCenter,
+                _ => TextFormatFlags.Left,
+            };
+            if (!AutoSize && TextAlign is not (ContentAlignment.TopLeft or ContentAlignment.TopCenter or ContentAlignment.TopRight)) {
+                // Wrapped text can only be aligned at the top by Windows: move the rectangle instead.
+                int spare = r.Height - (AutoEllipsis ? Font.Height : Theme.TextHeight(Text, Font, r.Width));
+                bool bottom = TextAlign is ContentAlignment.BottomLeft or ContentAlignment.BottomCenter or ContentAlignment.BottomRight;
+                if (spare > 0) r = new Rectangle(r.X, r.Y + (bottom ? spare : spare / 2), r.Width, r.Height - (bottom ? spare : spare / 2));
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, r, Enabled ? ForeColor : Theme.TextDisabled, flags);
         }
     }
 
     /// <summary>Thin horizontal divider.</summary>
     [System.ComponentModel.DesignerCategory("Code")]
-    public class Divider : Control {
-        public Divider() {
-            Height = Theme.S(17);
+    public class Divider : ThemedControl {
+        public Divider(int height = 17) {
+            Height = Theme.S(height);
             Dock = DockStyle.Top;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         }
 
         protected override void OnPaint(PaintEventArgs e) {
-            Color back = Theme.Surface;
-            for (Control c = Parent; c != null; c = c.Parent)
-                if (c.BackColor.A == 255) { back = c.BackColor; break; }
-            e.Graphics.Clear(back);
-            using var pen = new Pen(Theme.Border); e.Graphics.DrawLine(pen, 0, Height / 2, Width, Height / 2);
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, Height / 2, Width, Height / 2);
         }
     }
 
@@ -595,10 +630,10 @@ namespace ReflowLink.UI.Controls {
         public override Color ImageMarginGradientMiddle => Theme.SurfaceRaised;
         public override Color ImageMarginGradientEnd => Theme.SurfaceRaised;
         public override Color MenuBorder => Theme.BorderStrong;
-        public override Color MenuItemBorder => Theme.InputHover;
-        public override Color MenuItemSelected => Theme.InputHover;
-        public override Color MenuItemSelectedGradientBegin => Theme.InputHover;
-        public override Color MenuItemSelectedGradientEnd => Theme.InputHover;
+        public override Color MenuItemBorder => Theme.ButtonHover;
+        public override Color MenuItemSelected => Theme.ButtonHover;
+        public override Color MenuItemSelectedGradientBegin => Theme.ButtonHover;
+        public override Color MenuItemSelectedGradientEnd => Theme.ButtonHover;
         public override Color SeparatorDark => Theme.Border;
         public override Color SeparatorLight => Theme.Border;
         public override Color CheckBackground => Color.Transparent;
@@ -609,8 +644,24 @@ namespace ReflowLink.UI.Controls {
     public sealed class DarkMenuRenderer : ToolStripProfessionalRenderer {
         public DarkMenuRenderer() : base(new DarkColorTable()) { RoundedEdges = false; }
 
+        /// <summary>A menu in the style of the rest of the interface; its items' texts are shown as they are ("&amp;" included).</summary>
+        public static ContextMenuStrip CreateMenu(bool checks = false) => new() {
+            Renderer = new DarkMenuRenderer(),
+            ShowImageMargin = false,
+            ShowCheckMargin = checks,
+            Font = Theme.Body,
+            BackColor = Theme.SurfaceRaised,
+            ForeColor = Theme.Text,
+        };
+
+        public static ToolStripMenuItem CreateItem(string text, Action click) {
+            var item = new ToolStripMenuItem(text.Replace("&", "&&")) { Padding = new Padding(0, Theme.S(3), 0, Theme.S(3)) };
+            item.Click += (s, e) => click();
+            return item;
+        }
+
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
-            e.TextColor = e.Item.Enabled ? Theme.Text : Theme.TextFaint;
+            e.TextColor = e.Item.Enabled ? Theme.Text : Theme.TextDisabled;
             base.OnRenderItemText(e);
         }
 
@@ -618,8 +669,9 @@ namespace ReflowLink.UI.Controls {
             if (!e.Item.Selected || !e.Item.Enabled) return;
             var g = e.Graphics;
             Theme.HighQuality(g);
-            var r = new RectangleF(Theme.S(4), 1, e.Item.Width - Theme.S(8), e.Item.Height - 2);
-            using var p = Theme.Rounded(r, Theme.Sf(5)); using var b = new SolidBrush(Theme.InputHover); g.FillPath(b, p);
+            using var p = Theme.Rounded(new RectangleF(Theme.S(4), 1, e.Item.Width - Theme.S(8), e.Item.Height - 2), Theme.Sf(3));
+            using var b = new SolidBrush(Theme.ButtonHover);
+            g.FillPath(b, p);
         }
 
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) {
@@ -637,33 +689,25 @@ namespace ReflowLink.UI.Controls {
 
     /// <summary>Themed drop-down list (replacement for ComboBox).</summary>
     [System.ComponentModel.DesignerCategory("Code")]
-    public class ModernDropDown : ThemedControl {
-        private readonly System.Collections.Generic.List<string> _items = [];
+    public class ModernDropDown : ClickableControl {
+        private readonly List<string> _items = [];
         private int _index = -1;
-        private bool _hover, _open;
+        private bool _open;
+        private int _closedAt;
 
         public ModernDropDown() {
-            SetStyle(ControlStyles.Selectable, true);
-            Height = Theme.S(34);
+            Height = Theme.S(32);
             Width = Theme.S(180);
-            Cursor = Cursors.Hand;
-            TabStop = true;
         }
 
         public event EventHandler SelectedIndexChanged;
 
-        public System.Collections.Generic.IReadOnlyList<string> Items => _items;
+        public IReadOnlyList<string> Items => _items;
 
-        public void SetItems(System.Collections.Generic.IEnumerable<string> items, int selected = 0) {
+        public void SetItems(IEnumerable<string> items, int selected = 0) {
             _items.Clear();
             _items.AddRange(items);
             _index = _items.Count == 0 ? -1 : Math.Max(0, Math.Min(_items.Count - 1, selected));
-            Invalidate();
-        }
-
-        public void SetItemText(int index, string text) {
-            if (index < 0 || index >= _items.Count) return;
-            _items[index] = text;
             Invalidate();
         }
 
@@ -680,65 +724,72 @@ namespace ReflowLink.UI.Controls {
 
         public string SelectedItem => _index >= 0 && _index < _items.Count ? _items[_index] : null;
 
-        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
-        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
-        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
-
         protected override void OnMouseDown(MouseEventArgs e) {
             base.OnMouseDown(e);
-            if (e.Button == MouseButtons.Left && Enabled) { Focus(); ShowMenu(); }
+            if (e.Button != MouseButtons.Left || !Enabled) return;
+            // The click that closed the open list arrives here too: it closes the list, it doesn't open it again.
+            if (unchecked(Environment.TickCount - _closedAt) is >= 0 and < 250) return;
+            ShowMenu();
         }
 
-        protected override bool IsInputKey(Keys keyData) =>
-            keyData == Keys.Up || keyData == Keys.Down || base.IsInputKey(keyData);
+        /// <summary>The space bar opens the list.</summary>
+        protected override void OnClick(EventArgs e) {
+            base.OnClick(e);
+            if (e is not MouseEventArgs) ShowMenu();
+        }
+
+        protected override bool IsInputKey(Keys keyData) => keyData is Keys.Up or Keys.Down || base.IsInputKey(keyData);
 
         protected override void OnKeyDown(KeyEventArgs e) {
             base.OnKeyDown(e);
-            if (e.KeyCode == Keys.Down) { SelectedIndex = Math.Min(_items.Count - 1, _index + 1); e.Handled = true; } else if (e.KeyCode == Keys.Up) { SelectedIndex = Math.Max(0, _index - 1); e.Handled = true; } else if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter || (e.Alt && e.KeyCode == Keys.Down)) { ShowMenu(); e.Handled = true; }
+            bool open = e.Alt ? e.KeyCode is Keys.Down or Keys.Up : e.KeyCode is Keys.Enter or Keys.F4;
+            if (open) ShowMenu();
+            else if (e.Alt) return; // Alt+F4 closes the window
+            else if (e.KeyCode == Keys.Down) SelectedIndex = Math.Min(_items.Count - 1, _index + 1);
+            else if (e.KeyCode == Keys.Up) SelectedIndex = Math.Max(0, _index - 1);
+            else return;
+            e.Handled = true;
         }
 
         private void ShowMenu() {
-            if (_items.Count == 0) return;
-            var menu = new ContextMenuStrip {
-                Renderer = new DarkMenuRenderer(),
-                ShowImageMargin = false,
-                ShowCheckMargin = true,
-                Font = Theme.Body,
-                BackColor = Theme.SurfaceRaised,
-                ForeColor = Theme.Text,
-            };
+            if (_items.Count == 0 || _open) return;
+            var menu = DarkMenuRenderer.CreateMenu(checks: true);
             for (int i = 0; i < _items.Count; i++) {
-                int idx = i;
-                var it = new ToolStripMenuItem(_items[i]) { Checked = i == _index, Padding = new Padding(0, Theme.S(3), 0, Theme.S(3)) };
-                it.Click += (s, e) => SelectedIndex = idx;
-                menu.Items.Add(it);
+                int index = i;
+                var item = DarkMenuRenderer.CreateItem(_items[i], () => SelectedIndex = index);
+                item.Checked = i == _index;
+                menu.Items.Add(item);
             }
             menu.MinimumSize = new Size(Width, 0);
-            menu.Closed += (s, e) => { _open = false; Invalidate(); BeginInvoke(new Action(menu.Dispose)); };
+            menu.Closed += (s, e) => {
+                _open = false;
+                _closedAt = Environment.TickCount;
+                Invalidate();
+                BeginInvoke(new Action(menu.Dispose));
+            };
             _open = true;
             Invalidate();
             menu.Show(this, new Point(0, Height + Theme.S(2)));
+            if (_index >= 0) menu.Items[_index].Select();
         }
 
         protected override void OnPaint(PaintEventArgs e) {
             var g = e.Graphics;
             Theme.HighQuality(g);
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (var p = Theme.Rounded(r, Theme.Sf(7))) {
-                using (var b = new SolidBrush(!Enabled ? Theme.Surface : (_hover || _open) ? Theme.InputHover : Theme.Input)) g.FillPath(b, p);
-                using var pen = new Pen(Focused || _open ? Theme.Accent : Theme.Border); g.DrawPath(pen, p);
-            }
-            int pad = Theme.S(11);
-            int chev = Theme.S(12);
-            TextRenderer.DrawText(g, SelectedItem ?? "", Font, new Rectangle(pad, 0, Width - pad * 2 - chev - Theme.S(4), Height), Enabled ? Theme.Text : Theme.TextFaint, Theme.LeftMiddle);
-            IconPainter.Draw(g, Glyph.Chevron, new RectangleF(Width - pad - chev, (Height - chev) / 2f, chev, chev), Theme.TextDim);
+            using (var p = Theme.Rounded(r, Theme.Radius))
+            using (var b = new SolidBrush(!Enabled ? Theme.Blend(Theme.Button, ParentBack, 0.6f) : Hover || _open ? Theme.ButtonHover : Theme.Button))
+                g.FillPath(b, p);
+            PaintFocus(g, r, Theme.Radius);
+            int pad = Theme.S(11), chevron = Theme.S(11);
+            TextRenderer.DrawText(g, SelectedItem ?? "", Font, new Rectangle(pad, 0, Width - pad * 2 - chevron - Theme.S(6), Height), Enabled ? Theme.Text : Theme.TextDisabled, Theme.LeftMiddle);
+            IconPainter.Draw(g, Glyph.Chevron, new RectangleF(Width - pad - chevron, (Height - chevron) / 2f, chevron, chevron), Enabled ? Theme.TextDim : Theme.TextDisabled);
         }
     }
 
     // =====================================================================================
 
-    /// <summary>Rounded text input with optional unit suffix and validation state.</summary>
+    /// <summary>Text field with an optional unit and validation state.</summary>
     [System.ComponentModel.DesignerCategory("Code")]
     public class ModernTextBox : ThemedControl {
         protected readonly TextBox Inner;
@@ -746,7 +797,7 @@ namespace ReflowLink.UI.Controls {
         private bool _invalid, _hover;
 
         public ModernTextBox() {
-            Height = Theme.S(34);
+            Height = Theme.S(32);
             Width = Theme.S(160);
             Inner = new TextBox {
                 BorderStyle = BorderStyle.None,
@@ -764,6 +815,7 @@ namespace ReflowLink.UI.Controls {
             Cursor = Cursors.IBeam;
         }
 
+        /// <summary>Enter was pressed or the focus left the field.</summary>
         public event EventHandler Committed;
 
         public override string Text { get => Inner?.Text ?? ""; set { Inner?.Text = value ?? ""; } }
@@ -800,33 +852,37 @@ namespace ReflowLink.UI.Controls {
         protected override void OnEnabledChanged(EventArgs e) {
             base.OnEnabledChanged(e);
             if (Inner == null) return;
-            Inner.BackColor = Enabled ? Theme.Input : Theme.Surface;
-            Inner.ForeColor = Enabled ? Theme.Text : Theme.TextFaint;
+            Inner.BackColor = Fill;
+            Inner.ForeColor = Enabled ? Theme.Text : Theme.TextDisabled;
         }
+        protected override void OnParentChanged(EventArgs e) { base.OnParentChanged(e); if (Inner != null) Inner.BackColor = Fill; }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); Inner.Focus(); }
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
-        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Inner.Focus(); }
+
+        private Color Fill => Enabled ? Theme.Input : Theme.Blend(Theme.Input, ParentBack, 0.75f);
 
         private void LayoutInner() {
             if (Inner == null) return;
-            int pad = Theme.S(10);
-            int sfx = string.IsNullOrEmpty(_suffix) ? 0 : TextRenderer.MeasureText(_suffix, Theme.Small).Width + Theme.S(4);
+            int pad = Theme.S(9);
+            int sfx = string.IsNullOrEmpty(_suffix) ? 0 : Theme.TextWidth(_suffix, Theme.Small) + Theme.S(5);
             int h = Inner.PreferredHeight;
-            Inner.SetBounds(pad, Math.Max(1, (Height - h) / 2 + 1), Math.Max(10, Width - pad * 2 - sfx), h);
+            Inner.SetBounds(pad, Math.Max(1, (Height - h) / 2), Math.Max(10, Width - pad * 2 - sfx), h);
         }
 
         protected override void OnPaint(PaintEventArgs e) {
             var g = e.Graphics;
             Theme.HighQuality(g);
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            Color border = _invalid ? Theme.Red : Inner != null && Inner.Focused ? Theme.Accent : _hover ? Theme.BorderStrong : Theme.Border;
-            using (var p = Theme.Rounded(r, Theme.Sf(7))) {
-                using (var b = new SolidBrush(Enabled ? Theme.Input : Theme.Surface)) g.FillPath(b, p);
-                using var pen = new Pen(border, Inner.Focused || _invalid ? Theme.Sf(1.4f) : 1f); g.DrawPath(pen, p);
+            bool focused = Inner.Focused;
+            Color border = !Enabled ? Theme.Border : _invalid ? Theme.Red : focused ? Theme.Accent : _hover ? Theme.BorderStrong : Theme.Blend(Theme.Border, Theme.BorderStrong, 0.4f);
+            using (var p = Theme.Rounded(r, Theme.Radius)) {
+                using (var b = new SolidBrush(Fill)) g.FillPath(b, p);
+                using var pen = new Pen(border, Enabled && (focused || _invalid) ? Theme.Sf(1.4f) : 1f);
+                g.DrawPath(pen, p);
             }
             if (!string.IsNullOrEmpty(_suffix))
-                TextRenderer.DrawText(g, _suffix, Theme.Small, new Rectangle(0, 0, Width - Theme.S(10), Height), Theme.TextFaint, Theme.RightMiddle);
+                TextRenderer.DrawText(g, _suffix, Theme.Small, new Rectangle(0, 0, Width - Theme.S(9), Height), Enabled ? Theme.TextFaint : Theme.TextDisabled, Theme.RightMiddle);
         }
     }
 
@@ -851,8 +907,9 @@ namespace ReflowLink.UI.Controls {
 
         public event EventHandler ValueChanged;
 
+        /// <summary>The number in the field, also when it's out of range (see <see cref="IsValid"/>); null when it isn't one.</summary>
         public double? Value {
-            get => TryParse(Text, out double v) ? v : (double?)null;
+            get => TryParse(Text, out double v) ? v : null;
             set {
                 _setting = true;
                 Text = value.HasValue ? Format(value.Value) : "";
@@ -863,6 +920,26 @@ namespace ReflowLink.UI.Controls {
 
         public bool IsValid => TryParse(Text, out double v) && v >= Minimum - 1e-9 && v <= Maximum + 1e-9;
 
+        /// <summary>The number in the field when it's valid; otherwise null.</summary>
+        public double? ValidValue => IsValid ? Value : null;
+
+        /// <summary>
+        /// Calls <paramref name="apply"/> with a new value once it's complete (Enter, or leaving the field), never halfway
+        /// through typing: "1" on the way to "120" would already take effect. Anything invalid goes back to the last value.
+        /// </summary>
+        public void ApplyOnCommit(Action<double> apply) {
+            double? applied = Value;
+            Committed += (s, e) => {
+                if (ValidValue is not double v) {
+                    Value = applied;
+                    return;
+                }
+                if (applied is double old && Math.Abs(v - old) < 1e-9) return;
+                applied = v;
+                apply(v);
+            };
+        }
+
         public string Format(double v) =>
             v.ToString(Decimals <= 0 ? "0" : "0." + new string('#', Decimals), System.Globalization.CultureInfo.InvariantCulture);
 
@@ -870,7 +947,9 @@ namespace ReflowLink.UI.Controls {
             v = 0;
             if (string.IsNullOrWhiteSpace(s)) return false;
             s = s.Trim().Replace(',', '.');
-            return double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v);
+            // "NaN" and "Infinity" parse as numbers too, and would pass every limit check.
+            return double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v)
+                && !double.IsNaN(v) && !double.IsInfinity(v);
         }
 
         private void Validate() => Invalid = !IsValid;
@@ -883,8 +962,7 @@ namespace ReflowLink.UI.Controls {
 
         protected override void OnCommitted() {
             if (TryParse(Text, out double v)) {
-                v = Math.Round(v, Math.Max(0, Decimals));
-                string f = Format(v);
+                string f = Format(Math.Round(v, Math.Max(0, Decimals), MidpointRounding.AwayFromZero));
                 if (f != Text) Text = f;
             }
             base.OnCommitted();

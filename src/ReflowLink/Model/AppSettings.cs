@@ -10,6 +10,7 @@ using System.Text;
 using System.Xml;
 using System.Xml.Serialization;
 using ReflowLink.Protocol;
+using ReflowLink.Services;
 
 namespace ReflowLink.Model {
     /// <summary>Connection fields shared by the top IR settings and the bed heat settings.</summary>
@@ -200,7 +201,6 @@ namespace ReflowLink.Model {
 
         private static readonly XmlSerializer Serializer = new(typeof(AppSettings));
 
-
         /// <summary>
         /// Loads the settings. If the file can't be read, the copy kept from the previous save is used; if that fails too,
         /// the defaults are used. Either way <see cref="LoadWarning"/> says so, since the settings hold safety state (the
@@ -281,26 +281,42 @@ namespace ReflowLink.Model {
             return s;
         }
 
-        private static string Relocate(string path) =>
-            !string.IsNullOrEmpty(path) && path.StartsWith(LegacyDocumentsFolder, StringComparison.OrdinalIgnoreCase)
-                ? DocumentsFolder + path.Substring(LegacyDocumentsFolder.Length)
-                : path;
+        /// <summary>The new place of a path in the moved folder. A folder next to it that only starts with the same name stays as it is.</summary>
+        internal static string Relocate(string path) {
+            string old = LegacyDocumentsFolder;
+            return !string.IsNullOrEmpty(path) && path.StartsWith(old, StringComparison.OrdinalIgnoreCase)
+                && (path.Length == old.Length || path[old.Length] is '\\' or '/')
+                    ? DocumentsFolder + path.Substring(old.Length)
+                    : path;
+        }
 
         /// <summary>Saves the settings without ever leaving a half-written file; the previous file is kept as a backup.</summary>
         public void Save() {
             if (_installed) return; // imported settings are waiting for the restart: don't save over them
-            try { SaveTo(SettingsPath); } catch { /* settings are best-effort */ }
+            try {
+                SaveTo(SettingsPath);
+                _saveError = null;
+            } catch (Exception ex) {
+                // Best effort, but not silently: blocked patterns and bed targets are missing after a restart then.
+                if (ex.Message != _saveError) AppLog.Warning("Settings couldn't be saved: " + ex.Message);
+                _saveError = ex.Message;
+            }
         }
 
         private static bool _installed;
+        private static string _saveError;
 
         /// <summary>
-        /// Replaces the settings file with imported settings (the current file is kept as the backup) and stops this running
-        /// copy of ReflowLink from saving over them. ReflowLink must restart next to use them.
+        /// Replaces the settings file with imported settings and stops this running copy of ReflowLink from saving over them.
+        /// ReflowLink must restart next to use them. Returns the name under which the current settings were kept (in the
+        /// settings folder; the .bak doesn't do, as the next save replaces it).
         /// </summary>
-        public static void Install(AppSettings imported) {
+        public static string Install(AppSettings imported) {
+            string kept = $"settings-before-import-{DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}.xml";
+            if (File.Exists(SettingsPath)) File.Copy(SettingsPath, Path.Combine(SettingsFolder, kept), true);
             imported.SaveTo(SettingsPath);
             _installed = true;
+            return kept;
         }
 
         internal void SaveTo(string path) {
@@ -322,8 +338,10 @@ namespace ReflowLink.Model {
             ResponseTimeoutMs = Math.Max(100, Math.Min(5000, ResponseTimeoutMs));
             Retries = Math.Max(0, Math.Min(5, Retries));
             PollIntervalMs = Math.Max(200, Math.Min(10000, PollIntervalMs));
-            if (MaxTemperature is <= 0 or > 500) MaxTemperature = Station.MaxTemperature;
-            if (SimulatorSpeed is < 1 or > 50) SimulatorSpeed = 1;
+            // Written as "not inside the range", so that a NaN (from a damaged file) is caught too: every check against it passes.
+            if (MaxTemperature is not (> 0 and <= StationModel.HighestLimit)) MaxTemperature = Station.MaxTemperature;
+            if (PreviewStartTemperature is not (>= 0 and <= StationModel.HighestLimit)) PreviewStartTemperature = 25;
+            if (SimulatorSpeed is not (>= 1 and <= 50)) SimulatorSpeed = 1;
             if (LastSlot is < 0 or > 9) LastSlot = 0;
             BlockedPatterns = [.. (BlockedPatterns ?? []).Where(p => p is >= 0 and <= 9).Distinct()];
             if (WritingPattern is >= 0 and <= 9) {
@@ -389,12 +407,16 @@ namespace ReflowLink.Model {
         public long TotalWrites { get; set; }
 
         internal BedSwitchSettings Sanitize() {
-            ProportionalBand = Math.Max(1, Math.Min(200, ProportionalBand));
-            IntegralSeconds = Math.Max(0, Math.Min(3600, IntegralSeconds));
-            CycleSeconds = Math.Max(4, Math.Min(120, CycleSeconds));
+            var d = new BedSwitchSettings();
+            ProportionalBand = Clamp(ProportionalBand, 1, 200, d.ProportionalBand);
+            IntegralSeconds = Clamp(IntegralSeconds, 0, 3600, d.IntegralSeconds);
+            CycleSeconds = Clamp(CycleSeconds, 4, 120, d.CycleSeconds);
             TotalWrites = Math.Max(0, TotalWrites);
             return this;
         }
+
+        private static double Clamp(double value, double min, double max, double fallback) =>
+            double.IsNaN(value) ? fallback : Math.Max(min, Math.Min(max, value));
     }
 
     /// <summary>Settings of the bottom (bed) heater: a second PC410, or the top PC410's IN2 and OUT2.</summary>
@@ -460,8 +482,8 @@ namespace ReflowLink.Model {
             ResponseTimeoutMs = Math.Max(100, Math.Min(5000, ResponseTimeoutMs));
             Retries = Math.Max(0, Math.Min(5, Retries));
             PollIntervalMs = Math.Max(200, Math.Min(10000, PollIntervalMs));
-            if (MaxTemperature is <= 0 or > 500) MaxTemperature = StationModel.DefaultMaxTemperature;
-            if (SimulatorSpeed is < 1 or > 50) SimulatorSpeed = 1;
+            if (MaxTemperature is not (> 0 and <= StationModel.HighestLimit)) MaxTemperature = StationModel.DefaultMaxTemperature;
+            if (SimulatorSpeed is not (>= 1 and <= 50)) SimulatorSpeed = 1;
             PortName ??= "";
             return this;
         }
@@ -488,6 +510,8 @@ namespace ReflowLink.Model {
         [XmlAttribute("bedRamps")] public string BedRampList { get; set; } = "";
         /// <summary>Hold times of the steps (s), for the bed's program with a single PC410.</summary>
         [XmlAttribute("holds")] public string HoldList { get; set; } = "";
+        /// <summary>IR ramp rates of the steps (°C/s), to tell whether the pattern still holds the profile. Not saved before version 2.3.</summary>
+        [XmlAttribute("irRamps")] public string IrRampList { get; set; } = "";
 
         /// <summary>True when any step waits for the other heater.</summary>
         public bool Any => (WaitForBedMask | WaitForIrMask) != 0;
@@ -504,6 +528,9 @@ namespace ReflowLink.Model {
         [XmlIgnore]
         public IReadOnlyList<double> Holds => ParseList(HoldList);
 
+        [XmlIgnore]
+        public IReadOnlyList<double> IrRamps => ParseList(IrRampList);
+
         /// <summary>A bed target and an IR target were saved for every step (written by version 2.1 or later).</summary>
         public bool HasTargets => Steps > 0 && IrTargets.Count == Steps && BedTargets.Count == Steps;
 
@@ -513,27 +540,34 @@ namespace ReflowLink.Model {
         /// </summary>
         public bool HasBedProgram => HasTargets && BedRamps.Count == Steps && BedRamps.All(r => r is > 0 and <= 10) && Holds.Count == Steps;
 
-        /// <summary>True when <paramref name="p"/> (read from the controller) has the steps and IR targets saved here.</summary>
-        public bool Matches(ReflowProfile p) {
-            if (p == null || !HasTargets || p.Steps.Count != Steps) return false;
-            var ir = IrTargets;
-            for (int i = 0; i < Steps; i++)
-                if (Math.Abs(p.Steps[i].Target - ir[i]) > 0.15) return false;
-            return true;
-        }
+        /// <summary>
+        /// True when <paramref name="p"/> (read from the controller) has the steps, IR targets, IR ramps and holds saved here.
+        /// The bed's program is run from the values saved here, so a hold changed on the front panel counts as another pattern.
+        /// </summary>
+        public bool Matches(ReflowProfile p) =>
+            p != null && HasTargets && p.Steps.Count == Steps
+            && Same(IrTargets, p.Steps.Select(s => s.Target), 0.15)
+            && Same(IrRamps, p.Steps.Select(s => s.RampRate), RampTolerance)
+            && Same(Holds, p.Steps.Select(s => (double)s.HoldSeconds), HoldTolerance);
 
         /// <summary>
-        /// True when <paramref name="p"/> (read back from both controllers) has the steps, IR targets and bed targets saved
-        /// here. Allows half a degree, as a controller may keep whole degrees.
+        /// The same for a pattern read back from both controllers, with the bed's targets and ramps. Allows half a degree, as
+        /// a controller may keep whole degrees.
         /// </summary>
-        public bool MatchesPair(ReflowProfile p) {
-            if (p == null || !HasTargets || p.Steps.Count != Steps) return false;
-            var ir = IrTargets;
-            var bed = BedTargets;
-            for (int i = 0; i < Steps; i++)
-                if (Math.Abs(p.Steps[i].Target - ir[i]) > 0.6 || Math.Abs(p.Steps[i].BedTarget - bed[i]) > 0.6) return false;
-            return true;
-        }
+        public bool MatchesPair(ReflowProfile p) =>
+            p != null && HasTargets && p.Steps.Count == Steps
+            && Same(IrTargets, p.Steps.Select(s => s.Target), 0.6)
+            && Same(BedTargets, p.Steps.Select(s => s.BedTarget), 0.6)
+            && Same(IrRamps, p.Steps.Select(s => s.RampRate), RampTolerance)
+            && Same(BedRamps, p.Steps.Select(s => s.BedRampRate), RampTolerance)
+            && Same(Holds, p.Steps.Select(s => (double)s.HoldSeconds), HoldTolerance);
+
+        // Room for controllers that round what they're given: ramps to one decimal, holds to a tenth of a minute.
+        private const double RampTolerance = 0.06, HoldTolerance = 3;
+
+        /// <summary>The values read back are the saved ones; true as well for a list that an older version didn't save.</summary>
+        private static bool Same(IReadOnlyList<double> saved, IEnumerable<double> read, double tolerance) =>
+            saved.Count == 0 || saved.Zip(read, (a, b) => Math.Abs(a - b) <= tolerance).All(same => same);
 
         private static List<double> ParseList(string s) {
             var list = new List<double>();
@@ -561,6 +595,7 @@ namespace ReflowLink.Model {
                 BedTargetList = withBedTargets ? JoinList(p.Steps.Select(st => st.BedTarget)) : "",
                 BedRampList = withBedTargets ? JoinList(p.Steps.Select(st => st.BedRampRate), 4) : "",
                 HoldList = withBedTargets ? JoinList(p.Steps.Select(st => (double)st.HoldSeconds), 0) : "",
+                IrRampList = withBedTargets ? JoinList(p.Steps.Select(st => st.RampRate), 4) : "",
             };
             for (int i = 0; i < p.Steps.Count; i++) {
                 if (p.Steps[i].WaitForBed) s.WaitForBedMask |= 1 << i;
@@ -603,6 +638,7 @@ namespace ReflowLink.Model {
 
         private readonly StreamWriter _w;
         private readonly DateTime _start;
+        private readonly double _timeScale;
         private readonly bool _withBed, _withOut2, _withIrIn2, _withBedIn2;
         private readonly CultureInfo _culture;
         private readonly string _sep;
@@ -613,10 +649,12 @@ namespace ReflowLink.Model {
         /// <param name="withBedIn2">Adds the second PC410's IN2 reading (information only).</param>
         /// <param name="localFormat">Use this PC's list separator and decimal mark instead of commas and points.</param>
         /// <param name="metadata">Lines describing the run (station, pattern, profile…), written before the column names.</param>
+        /// <param name="timeScale">How much faster than real time a simulator runs: elapsed_s counts its process time, like the chart.</param>
         public CsvRecorder(string folder, string label, bool withBed = false, bool withOut2 = false, bool withIrIn2 = false, bool withBedIn2 = false,
-            bool localFormat = false, IEnumerable<string> metadata = null) {
+            bool localFormat = false, IEnumerable<string> metadata = null, double timeScale = 1) {
             Directory.CreateDirectory(folder);
             _start = DateTime.Now;
+            _timeScale = timeScale;
             _withBed = withBed;
             _withOut2 = withBed && withOut2;
             _withIrIn2 = withIrIn2;
@@ -626,7 +664,7 @@ namespace ReflowLink.Model {
             // Never overwrite an earlier recording (two runs started within the same second get a suffix).
             FileStream fs = null;
             for (int n = 0; fs == null; n++) {
-                FilePath = Path.Combine(folder, $"{_start:yyyy-MM-dd_HHmmss}_{safe}{(n == 0 ? "" : "_" + n)}.csv");
+                FilePath = Path.Combine(folder, $"{_start.ToString("yyyy-MM-dd_HHmmss", CultureInfo.InvariantCulture)}_{safe}{(n == 0 ? "" : "_" + n)}.csv");
                 try {
                     fs = new FileStream(FilePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
                 } catch (IOException) when (n < 100 && File.Exists(FilePath)) { }
@@ -661,7 +699,7 @@ namespace ReflowLink.Model {
             string sep = _sep;
             var line = new StringBuilder(string.Join(sep,
                 t.Time.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
-                (t.Time - _start).TotalSeconds.ToString("0.0", c),
+                ((t.Time - _start).TotalSeconds * _timeScale).ToString("0.0", c),
                 t.Pv?.ToString("0.0", c) ?? "",
                 t.Sp?.ToString("0.0", c) ?? "",
                 t.Op?.ToString("0", c) ?? "",
@@ -681,7 +719,8 @@ namespace ReflowLink.Model {
             if (_withBedIn2) line.Append(sep).Append(bed?.Pv2?.ToString("0.0", c) ?? "");
             _w.WriteLine(line.ToString());
             Rows++;
-            // Every row reaches the disk: a crash or power cut loses at most the last reading.
+            // Handed to Windows row by row: a crash of ReflowLink loses nothing. (After a power cut the last few seconds can be
+            // missing; forcing every row onto the disk would hold up the readings on a slow one.)
             _w.Flush();
         }
 

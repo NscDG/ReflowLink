@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Marius Sumutiu. All rights reserved.
 
 using System;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
@@ -23,62 +22,35 @@ namespace ReflowLink.UI.Pages {
         public BackupPage(AppState state)
             : base(state, "Backup & Restore", "Save your setup and profiles to one file, or restore them on this or another PC") {
             // ---------------------------------------------------------------- export
-            var export = Card("Export setup", "Saves everything in one .rlbackup file");
-            var ef = Body(export);
-            ef.Controls.Add(Para("The file holds:", Theme.Body, Theme.Text, 0));
-            ef.Controls.Add(Para(
-                "• Settings: station, connections, temperature limits, bed heat setup, logging and recording options.\n"
-                + "• What ReflowLink keeps for each controller pattern: bed targets and ramps, Wait for Bed / Wait for IR, blocked patterns.\n"
-                + "• The P, I and D saved before an auto-tune.\n"
-                + "• Your profiles (the files in Documents\\ReflowLink\\Profiles), when switched on below.",
-                Theme.Small, Theme.TextDim, 4));
-            ef.Controls.Add(Para("Folders on this PC aren't included, so the file can be given to someone else.", Theme.Small, Theme.TextFaint, 8));
-            _withProfiles = new ToggleSwitch("Include profiles") { Checked = true, Margin = new Padding(0, Theme.S(14), 0, 0) };
-            ef.Controls.Add(_withProfiles);
-            _profileCount = Para("", Theme.Small, Theme.TextFaint, 4);
-            ef.Controls.Add(_profileCount);
-            var exportButton = new ModernButton("Export…", Glyph.Upload, ButtonKind.Primary) { Margin = new Padding(0, Theme.S(16), 0, 0) };
+            var export = new Section("Export setup", "Saves everything in one .rlbackup file", 8);
+            export.Add(new ThemedLabel("The file holds:"), 4);
+            foreach (string item in new[] {
+                "Settings: station, connections, temperature limits, bed heat setup, logging and recording options.",
+                "What ReflowLink keeps for each controller pattern: bed targets and ramps, Wait for Bed / Wait for IR, blocked patterns.",
+                "The P, I and D saved before an auto-tune.",
+                "Your profiles (the files in Documents\\ReflowLink\\Profiles), when switched on below.",
+            }) export.Add(new BulletItem(item));
+            export.Add(new ThemedLabel("Paths on this PC, like the log folder, aren't included, so the file can be given to someone else.", Theme.Small, Theme.TextFaint), 4);
+            _withProfiles = export.Natural(new ToggleSwitch("Include profiles") { Checked = true }, 10);
+            _profileCount = export.Add(new ThemedLabel("", Theme.Small, Theme.TextFaint));
+            var exportButton = export.Natural(new ModernButton("Export…", Glyph.Upload, ButtonKind.Primary), 10);
             exportButton.Click += (s, e) => Export();
-            ef.Controls.Add(exportButton);
-            Fit(export, ef);
 
             // ---------------------------------------------------------------- import
-            var import = Card("Import setup", "Restores a backup made here or on another PC");
-            var im = Body(import);
-            im.Controls.Add(Para("After choosing the file you can import:", Theme.Body, Theme.Text, 0));
-            im.Controls.Add(Para(
-                "• Everything: your settings are replaced by the backup's and its profiles are added. ReflowLink then restarts. "
-                + "Disconnect the controllers first.\n"
-                + "• Profiles only: just adds the profiles and keeps your settings. Use this for a backup from another station: "
-                + "the pattern data in it belongs to that station's controllers.",
-                Theme.Small, Theme.TextDim, 4));
-            im.Controls.Add(Para("A profile you already have is left as it is. If a different one has the same name, both are kept and the imported one is "
-                + "renamed “… (imported)”. Your current settings are kept as settings.xml.bak.", Theme.Small, Theme.TextFaint, 8));
-            var importButton = new ModernButton("Import…", Glyph.Download) { Margin = new Padding(0, Theme.S(16), 0, 0) };
+            var import = new Section("Import setup", "Restores a backup made here or on another PC", 8);
+            import.Add(new ThemedLabel("After choosing the file you can import:"), 4);
+            import.Add(new BulletItem("Everything: your settings are replaced by the backup's and its profiles are added. ReflowLink then restarts. "
+                + "Disconnect the controllers first."));
+            import.Add(new BulletItem("Profiles only: just adds the profiles and keeps your settings. Use this for a backup from another station: "
+                + "the pattern data in it belongs to that station's controllers."));
+            import.Add(new ThemedLabel("A profile you already have is left as it is. If a different one has the same name, both are kept and the imported one is "
+                + "renamed “… (imported)”. Your current settings are kept in a file next to the new ones.", Theme.Small, Theme.TextFaint), 4);
+            var importButton = import.Natural(new ModernButton("Import…", Glyph.Download), 10);
             importButton.Click += (s, e) => Import();
-            im.Controls.Add(importButton);
-            Fit(import, im);
 
-            // ---------------------------------------------------------------- layout
-            var grid = Table(2, 1);
-            grid.Dock = DockStyle.Top;
-            grid.AutoSize = true;
-            grid.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            export.Dock = import.Dock = DockStyle.Top;
-            export.Margin = new Padding(0, 0, Theme.S(8), 0);
-            import.Margin = new Padding(Theme.S(8), 0, 0, 0);
-            grid.Controls.Add(export, 0, 0);
-            grid.Controls.Add(import, 1, 0);
-            int height = Math.Max(export.Height, import.Height);
-            export.Height = import.Height = height;
-
-            var scroller = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Window };
-            Theme.ApplyDarkScrollbars(scroller);
-            scroller.Controls.Add(grid);
-            Controls.Add(scroller);
+            var columns = new Columns(12, 360, 1, 1) { SameHeight = true };
+            columns.Controls.AddRange([export, import]);
+            Controls.Add(new ScrollHost(columns));
         }
 
         public override void OnShown() {
@@ -148,6 +120,8 @@ namespace ReflowLink.UI.Pages {
                 DarkDialog.Error(FindForm(), "Disconnect first", "Disconnect both controllers before importing settings: the station, connections and bed setup are about to change.");
                 return;
             }
+            // ReflowLink restarts afterwards: ask about unsaved changes to a profile first, as when closing it.
+            if (everything && State.ConfirmUnsaved?.Invoke() == false) return;
 
             ProfileRestoreResult restored;
             try {
@@ -167,13 +141,15 @@ namespace ReflowLink.UI.Pages {
                 DarkDialog.Show(FindForm(), "Profiles imported", profileText + "\n\nOpen them on the Profiles page.", DialogTone.Info, ["OK"]);
                 return;
             }
+            string kept;
             try {
-                AppSettings.Install(backup.SettingsForThisPc(State.Settings, AppSettings.ProfilesFolder));
+                kept = AppSettings.Install(backup.SettingsForThisPc(State.Settings, AppSettings.ProfilesFolder));
             } catch (Exception ex) {
                 DarkDialog.Error(FindForm(), "Couldn't import the settings", $"{profileText}\n\nThe settings couldn't be written ({ex.Message}); your current settings are unchanged.");
                 return;
             }
-            DarkDialog.Show(FindForm(), "Setup imported", profileText + "\n\nReflowLink restarts now to use the imported settings.", DialogTone.Info, ["Restart"]);
+            DarkDialog.Show(FindForm(), "Setup imported", $"{profileText}\n\nThe settings you had were kept as {kept} in {AppSettings.SettingsFolder}."
+                + "\n\nReflowLink restarts now to use the imported ones.", DialogTone.Info, ["Restart"]);
             Application.Restart();
         }
 
@@ -182,38 +158,5 @@ namespace ReflowLink.UI.Pages {
             BedMode.SecondPc410 => "second PC410",
             _ => "off (top IR only)",
         };
-
-        // ---------------------------------------------------------------- builders
-
-        private static CardPanel Card(string title, string subtitle) {
-            var c = new CardPanel { Padding = Theme.Pad(20, 16, 20, 20) };
-            c.Controls.Add(new CardHeader(title, subtitle));
-            return c;
-        }
-
-        private static FlowLayoutPanel Body(CardPanel card) {
-            var f = new FlowLayoutPanel {
-                Dock = DockStyle.Top,
-                FlowDirection = FlowDirection.TopDown,
-                WrapContents = false,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                BackColor = Color.Transparent,
-                Padding = new Padding(0, Theme.S(6), 0, 0),
-            };
-            card.Controls.Add(f);
-            f.BringToFront();
-            return f;
-        }
-
-        private static ThemedLabel Para(string text, Font font, Color color, int top) =>
-            new(text, font, color) { AutoSize = true, MaximumSize = new Size(Theme.S(440), 0), Margin = new Padding(0, Theme.S(top), 0, 0) };
-
-        private static void Fit(CardPanel card, FlowLayoutPanel body) {
-            int h = card.Padding.Vertical;
-            foreach (Control c in card.Controls)
-                h += c == body ? body.GetPreferredSize(new Size(Theme.S(480), 0)).Height : c.Height;
-            card.Height = h + Theme.S(6);
-        }
     }
 }
